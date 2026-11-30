@@ -1,8 +1,6 @@
-use crate::types::{MotionField, MotionVector};
+use crate::types::{ChromaSubsampling, MotionField, MotionVector, YuvFrame};
 use rayon::prelude::*;
 
-/// Computes 4x4 Walsh-Hadamard Sum of Absolute Transformed Differences (SATD).
-/// Classical public-domain frequency-domain residual metric for motion & intra cost.
 #[inline]
 pub fn satd_4x4(a: &[f32], a_stride: usize, b: &[f32], b_stride: usize) -> f32 {
     let mut m = [[0.0f32; 4]; 4];
@@ -38,7 +36,6 @@ pub fn satd_4x4(a: &[f32], a_stride: usize, b: &[f32], b_stride: usize) -> f32 {
     satd * 0.25
 }
 
-/// Computes 8x8 SATD by summing four 4x4 Hadamard transforms.
 #[inline]
 pub fn satd_8x8(a: &[f32], a_stride: usize, b: &[f32], b_stride: usize) -> f32 {
     satd_4x4(a, a_stride, b, b_stride)
@@ -47,7 +44,6 @@ pub fn satd_8x8(a: &[f32], a_stride: usize, b: &[f32], b_stride: usize) -> f32 {
         + satd_4x4(&a[4 * a_stride + 4..], a_stride, &b[4 * b_stride + 4..], b_stride)
 }
 
-/// Computes Sum of Absolute Differences (SAD) for an arbitrary block size inside bounded coordinates.
 #[inline]
 pub fn sad_block(
     curr: &[f32],
@@ -75,7 +71,6 @@ pub fn sad_block(
     sum
 }
 
-/// Evaluates bilinear-interpolated pixel sample at floating-point coordinates.
 #[inline]
 pub fn sample_bilinear(plane: &[f32], width: usize, height: usize, fx: f32, fy: f32) -> f32 {
     let cx = fx.clamp(0.0, (width - 1) as f32);
@@ -99,7 +94,6 @@ pub fn sample_bilinear(plane: &[f32], width: usize, height: usize, fx: f32, fy: 
     top + (bot - top) * wy
 }
 
-/// Computes a 2x downsampled plane for fast hierarchical motion search.
 pub fn downsample_2x(plane: &[f32], width: usize, height: usize) -> (Vec<f32>, usize, usize) {
     let dw = (width / 2).max(1);
     let dh = (height / 2).max(1);
@@ -120,10 +114,77 @@ pub fn downsample_2x(plane: &[f32], width: usize, height: usize) -> (Vec<f32>, u
     (out, dw, dh)
 }
 
-/// Estimates hierarchical coarse-to-fine Diamond Search motion vectors with half-pixel refinement.
+/// Luma-only hierarchical Diamond Search Motion Estimation (used by SceneDetector & analysis).
 pub fn estimate_motion_field(
     curr: &[f32],
     prev: &[f32],
+    width: usize,
+    height: usize,
+    block_size: usize,
+) -> MotionField {
+    estimate_motion_field_internal(curr, prev, None, width, height, block_size)
+}
+
+/// Chroma-aware (`mc-use-chroma`) hierarchical Diamond Search Motion Estimation.
+/// Adds weighted Cb/Cr SAD terms to prevent chroma ghosting across luma-matched objects.
+pub fn estimate_motion_field_yuv(
+    curr: &YuvFrame,
+    prev: &YuvFrame,
+    block_size: usize,
+) -> MotionField {
+    let chroma_ctx = if curr.subsampling != ChromaSubsampling::Gray && !curr.u.is_empty() && !prev.u.is_empty() {
+        Some((curr, prev))
+    } else {
+        None
+    };
+    estimate_motion_field_internal(&curr.y, &prev.y, chroma_ctx, curr.width, curr.height, block_size)
+}
+
+fn chroma_sad_term(
+    curr: &YuvFrame,
+    prev: &YuvFrame,
+    bx: usize,
+    by: usize,
+    dx: isize,
+    dy: isize,
+    block_size: usize,
+) -> f32 {
+    let (sx, sy) = match curr.subsampling {
+        ChromaSubsampling::Gray => return 0.0,
+        ChromaSubsampling::Yuv420 => (2usize, 2usize),
+        ChromaSubsampling::Yuv422 => (2usize, 1usize),
+        ChromaSubsampling::Yuv444 => (1usize, 1usize),
+    };
+    let cw = curr.chroma_width;
+    let ch = curr.chroma_height;
+    let cbs_x = (block_size / sx).max(1).min(cw);
+    let cbs_y = (block_size / sy).max(1).min(ch);
+    let cbx = (bx / sx).min(cw.saturating_sub(cbs_x));
+    let cby = (by / sy).min(ch.saturating_sub(cbs_y));
+    let cdx = dx / (sx as isize);
+    let cdy = dy / (sy as isize);
+
+    let mut c_sad = 0.0f32;
+    for y in 0..cbs_y {
+        let cy = cby + y;
+        let py = (cy as isize + cdy).clamp(0, (ch - 1) as isize) as usize;
+        let crow = cy * cw;
+        let prow = py * cw;
+        for x in 0..cbs_x {
+            let cx = cbx + x;
+            let px = (cx as isize + cdx).clamp(0, (cw - 1) as isize) as usize;
+            c_sad += (curr.u[crow + cx] - prev.u[prow + px]).abs()
+                + (curr.v[crow + cx] - prev.v[prow + px]).abs();
+        }
+    }
+    // Normalize chroma term relative to luma block scale
+    c_sad * 0.35 * ((sx * sy) as f32 * 0.5)
+}
+
+fn estimate_motion_field_internal(
+    curr: &[f32],
+    prev: &[f32],
+    chroma_ctx: Option<(&YuvFrame, &YuvFrame)>,
     width: usize,
     height: usize,
     block_size: usize,
@@ -144,7 +205,6 @@ pub fn estimate_motion_field(
             for col in 0..cols {
                 let bx = col * block_size;
 
-                // Stage 1: Coarse Diamond Search on 2x downsampled image (up to +-32 full-res range)
                 let dbx = (bx / 2).min(dw.saturating_sub(ds_block));
                 let dby = (by / 2).min(dh.saturating_sub(ds_block));
 
@@ -180,16 +240,24 @@ pub fn estimate_motion_field(
                     }
                 }
 
-                // Stage 2: Fine full-resolution Diamond Search comparing coarse projection vs zero-MV
+                let cost_fn = |dx: isize, dy: isize| -> f32 {
+                    let y_s = sad_block(curr, prev, width, height, bx, by, dx, dy, block_size);
+                    if let Some((cyuv, pyuv)) = chroma_ctx {
+                        y_s + chroma_sad_term(cyuv, pyuv, bx, by, dx, dy, block_size)
+                    } else {
+                        y_s
+                    }
+                };
+
                 let mut fdx = cdx * 2;
                 let mut fdy = cdy * 2;
-                let mut best_sad = sad_block(curr, prev, width, height, bx, by, fdx, fdy, block_size);
+                let mut best_cost = cost_fn(fdx, fdy);
 
-                let zero_sad = sad_block(curr, prev, width, height, bx, by, 0, 0, block_size);
-                if zero_sad <= best_sad {
+                let zero_cost = cost_fn(0, 0);
+                if zero_cost <= best_cost {
                     fdx = 0;
                     fdy = 0;
-                    best_sad = zero_sad;
+                    best_cost = zero_cost;
                 }
 
                 for step in [2isize, 1] {
@@ -204,9 +272,9 @@ pub fn estimate_motion_field(
                         if tx.abs() > 36 || ty.abs() > 36 {
                             continue;
                         }
-                        let s = sad_block(curr, prev, width, height, bx, by, tx, ty, block_size);
-                        if s < best_sad {
-                            best_sad = s;
+                        let s = cost_fn(tx, ty);
+                        if s < best_cost {
+                            best_cost = s;
                             next_x = tx;
                             next_y = ty;
                         }
@@ -215,10 +283,9 @@ pub fn estimate_motion_field(
                     fdy = next_y;
                 }
 
-                // Stage 3: Half-pixel bilinear refinement on best integer candidate
                 let mut best_fx = fdx as f32;
                 let mut best_fy = fdy as f32;
-                let mut best_sub_sad = best_sad;
+                let mut best_sub_sad = sad_block(curr, prev, width, height, bx, by, fdx, fdy, block_size);
 
                 for &(ox, oy) in &[
                     (-0.5f32, 0.0f32),
@@ -245,7 +312,6 @@ pub fn estimate_motion_field(
                     }
                 }
 
-                // Stage 4: Compute Hadamard SATD and block match confidence
                 let mut pred_patch = [0.0f32; 256];
                 let mut curr_patch = [0.0f32; 256];
                 let bs_clamped = block_size.min(16);

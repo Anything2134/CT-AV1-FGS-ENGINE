@@ -1,5 +1,9 @@
+use crate::daala::{cdef_find_dir_8x8, hdr_perceptual_scale};
 use crate::motion::sample_bilinear;
-use crate::types::{ColorRange, ContentType, GrainProfile, MotionField, TransferCurve};
+use crate::types::{
+    ChromaSubsampling, ColorRange, ContentType, GrainChromaMode, GrainProfile, MotionField,
+    TransferCurve, YuvFrame,
+};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 
@@ -17,19 +21,32 @@ struct BlockSample {
 pub struct MutagenEngine {
     pub no_noise_bias: bool,
     pub digital_mode: Option<u8>,
+    pub transfer: TransferCurve,
+    pub grain_chroma: GrainChromaMode,
 }
 
 impl MutagenEngine {
-    pub fn new(no_noise_bias: bool, digital_mode: Option<u8>) -> Self {
+    pub fn new(
+        no_noise_bias: bool,
+        digital_mode: Option<u8>,
+        transfer: TransferCurve,
+        grain_chroma: GrainChromaMode,
+    ) -> Self {
         Self {
             no_noise_bias,
             digital_mode,
+            transfer,
+            grain_chroma,
         }
     }
 
+    /// Analyzes frame noise using Scharr + Daala 8-angle CDEF directional rejection,
+    /// 2D planar detrending, Immerkaer MAD, 8x8 DCT blockiness, motion-compensated
+    /// temporal residual verification, HDR PQ/HLG scaling, NLM consensus, and Yule-Walker AR.
     pub fn analyze_frame(
         &self,
         luma: &[f32],
+        yuv_opt: Option<&YuvFrame>,
         prev_luma: Option<&[f32]>,
         motion: Option<&MotionField>,
         width: usize,
@@ -46,6 +63,12 @@ impl MutagenEngine {
             ContentType::LiveAction => 5.5f32,
         };
 
+        let cdef_dir_thresh = match ctype {
+            ContentType::TwoD => 12.0f32,
+            ContentType::ThreeD => 18.0f32,
+            ContentType::LiveAction => 28.0f32,
+        };
+
         let total_pixels = (width * height).max(1) as f32;
         let frame_mean_luma = luma.iter().sum::<f32>() / total_pixels;
 
@@ -57,6 +80,23 @@ impl MutagenEngine {
                     for bx in (0..blocks_x).step_by(2) {
                         let y_start = by * block_size;
                         let x_start = bx * block_size;
+
+                        // Check Daala 8-angle CDEF directional variance on the four 8x8 quadrants
+                        let mut max_cdef_dir_var = 0.0f32;
+                        for qy in 0..2 {
+                            for qx in 0..2 {
+                                let off = (y_start + qy * 8) * width + (x_start + qx * 8);
+                                let d = cdef_find_dir_8x8(&luma[off..], width);
+                                if d.dir_var > max_cdef_dir_var {
+                                    max_cdef_dir_var = d.dir_var;
+                                }
+                            }
+                        }
+
+                        if max_cdef_dir_var > cdef_dir_thresh * 3.0 {
+                            local.push((None, max_edge * 1.5));
+                            continue;
+                        }
 
                         let mut scharr_acc = 0.0f32;
                         let mut scharr_max = 0.0f32;
@@ -206,6 +246,10 @@ impl MutagenEngine {
                             }
                         }
 
+                        // Apply Invariant VI HDR transfer curve sensitivity weighting
+                        let hdr_w = hdr_perceptual_scale(mean, self.transfer);
+                        sigma_eff *= hdr_w;
+
                         let mut autocorr_acc = 0.0f32;
                         for y in 0..block_size {
                             for x in 0..block_size {
@@ -235,7 +279,7 @@ impl MutagenEngine {
                             Some(BlockSample {
                                 bin_center: nearest_bin,
                                 sigma_eff,
-                                sigma_imm,
+                                sigma_imm: sigma_imm * hdr_w,
                                 blockiness,
                                 rho,
                                 detrended,
@@ -400,11 +444,46 @@ impl MutagenEngine {
             default_70mm_ar_coeffs(lag)
         };
 
+        // Measure genuine chroma sensor noise on U/V planes if available
+        let (chroma_sigma, profile_cb, profile_cr, chroma_scaling_from_luma) =
+            if let Some(yuv) = yuv_opt {
+                if yuv.subsampling != ChromaSubsampling::Gray && yuv.chroma_width >= 16 && yuv.chroma_height >= 16 {
+                    let sig_u = estimate_chroma_plane_mad(&yuv.u, yuv.chroma_width, yuv.chroma_height);
+                    let sig_v = estimate_chroma_plane_mad(&yuv.v, yuv.chroma_width, yuv.chroma_height);
+                    let avg_c = (sig_u + sig_v) * 0.5;
+                    let emit_chroma = match self.grain_chroma {
+                        GrainChromaMode::On => true,
+                        GrainChromaMode::Off => false,
+                        GrainChromaMode::Auto => self.digital_mode.is_some() && avg_c >= 0.75,
+                    };
+                    if emit_chroma && avg_c >= 0.35 {
+                        let cb_val = (sig_u * 2.1).round().clamp(1.0, 24.0) as u8;
+                        let cr_val = (sig_v * 2.1).round().clamp(1.0, 24.0) as u8;
+                        (
+                            avg_c,
+                            vec![(16, 1), (64, cb_val), (128, cb_val), (192, cb_val), (240, 1)],
+                            vec![(16, 1), (64, cr_val), (128, cr_val), (192, cr_val), (240, 1)],
+                            false,
+                        )
+                    } else {
+                        (avg_c, vec![], vec![], true)
+                    }
+                } else {
+                    (0.0, vec![], vec![], true)
+                }
+            } else {
+                (0.0, vec![], vec![], true)
+            };
+
         GrainProfile {
             lag,
             ar_coeffs_y,
             profile_sy,
+            profile_cb,
+            profile_cr,
+            chroma_scaling_from_luma,
             avg_sigma: authentic_grain_sigma,
+            chroma_sigma,
             unwanted_noise_sigma,
             blockiness: avg_blockiness,
             mean_luma: frame_mean_luma,
@@ -412,6 +491,36 @@ impl MutagenEngine {
             hf_ratio: avg_hf_ratio,
         }
     }
+}
+
+fn estimate_chroma_plane_mad(plane: &[f32], width: usize, height: usize) -> f32 {
+    if width < 8 || height < 8 {
+        return 0.0;
+    }
+    let mut imm_abs = Vec::with_capacity((width / 4) * (height / 4));
+    for y in (1..height - 1).step_by(4) {
+        for x in (1..width - 1).step_by(4) {
+            let p00 = plane[(y - 1) * width + x - 1];
+            let p01 = plane[(y - 1) * width + x];
+            let p02 = plane[(y - 1) * width + x + 1];
+            let p10 = plane[y * width + x - 1];
+            let p11 = plane[y * width + x];
+            let p12 = plane[y * width + x + 1];
+            let p20 = plane[(y + 1) * width + x - 1];
+            let p21 = plane[(y + 1) * width + x];
+            let p22 = plane[(y + 1) * width + x + 1];
+
+            let imm = (p00 - 2.0 * p01 + p02 - 2.0 * p10 + 4.0 * p11 - 2.0 * p12
+                + p20 - 2.0 * p21 + p22)
+                .abs();
+            imm_abs.push(imm);
+        }
+    }
+    if imm_abs.is_empty() {
+        return 0.0;
+    }
+    imm_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0
 }
 
 pub fn default_70mm_ar_coeffs(lag: u8) -> Vec<i32> {
@@ -478,7 +587,6 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
     };
 
     let var0 = gamma(0, 0).max(1e-6);
-
     let mut mat_r = vec![0.0f64; n * n];
     let mut vec_r = vec![0.0f64; n];
 
@@ -578,7 +686,11 @@ pub fn fallback_analyze_frame(luma: &[f32], width: usize, height: usize) -> Grai
         lag: 2,
         ar_coeffs_y: default_70mm_ar_coeffs(2),
         profile_sy,
+        profile_cb: vec![],
+        profile_cr: vec![],
+        chroma_scaling_from_luma: true,
         avg_sigma,
+        chroma_sigma: 0.0,
         unwanted_noise_sigma: avg_sigma * 0.5,
         blockiness: 1.0,
         mean_luma: frame_mean_luma,

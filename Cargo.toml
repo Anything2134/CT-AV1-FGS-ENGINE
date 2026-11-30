@@ -1,14 +1,27 @@
 [package]
 name = "ct-av1-fgs-engine"
-version = "2.3.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["Anything2134"]
-description = "CT-AV1-FGS-ENGINE: Modular Rust AV1 Film Grain Synthesis, Motion-Compensated Denoiser, and SVT-AV1 Event Engine"
+description = "CT-AV1-FGS-ENGINE: Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine"
 license = "Apache-2.0"
 
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
 rayon = "1.10"
+
+[lib]
+name = "ct_fgs_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ct-av1-fgs-engine"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [profile.release]
 opt-level = 3

@@ -1,42 +1,45 @@
-mod denoiser;
-mod fgs_out;
-mod motion;
-mod mutagen;
-mod scene;
-mod types;
-mod y4m;
-
 use clap::Parser;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
-use denoiser::denoise_and_degrain_frame;
-use fgs_out::{
-    compute_fgs_retention_scale, rand_seed, write_av1an_chunks_and_zones, write_fgs_events_jsonl,
-    write_filmgrn1_table, write_svt_c_bridge, write_vs_plugin_module, write_vs_telemetry_json,
+use ct_fgs_engine::denoiser::denoise_and_degrain_frame;
+use ct_fgs_engine::fgs_out::{
+    compute_fgs_retention_scale, deterministic_grain_seed, write_av1an_chunks_and_zones,
+    write_fgs_events_jsonl, write_filmgrn1_table, write_frame_priors_jsonl, write_svt_c_bridge,
+    write_vs_plugin_module, write_vs_telemetry_json,
 };
-use motion::estimate_motion_field;
-use mutagen::{
+use ct_fgs_engine::motion::estimate_motion_field;
+use ct_fgs_engine::mutagen::{
     classify_frame_auto, fallback_analyze_frame, generate_iso_photon_profile,
     get_subtle_70mm_profile, MutagenEngine,
 };
-use scene::{parse_av1an_scenes, SceneDetector};
-use types::{
-    Av1anEncoder, ColorRange, ContentType, FgsBalanceMode, FgsTableEntry, GrainProfile,
-    MutagenState, TimeUnitMode, TransferCurve, VsSceneTelemetry, YuvFrame,
+use ct_fgs_engine::scene::{parse_av1an_scenes, SceneDetector};
+use ct_fgs_engine::types::{
+    Av1anEncoder, ChromaSubsampling, ColorRange, ContentType, FgsBalanceMode, FgsTableEntry,
+    FramePriors, GrainChromaMode, GrainPolicy, GrainProfile, MutagenState, SourceRepairMode,
+    TimeUnitMode, TransferCurve, TuneProfile, VsSceneTelemetry, YuvFrame,
 };
-use y4m::{Y4mStream, Y4mWriter};
+use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "2.3.0")]
-#[command(about = "Modular AV1 Film Grain Synthesis, Motion-Compensated Denoiser, and SVT-AV1 Event Engine")]
+#[command(version = "3.0.0")]
+#[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
     input: Option<PathBuf>,
 
     #[arg(short, long, default_value = "70mm_grain.tbl", help = "Output .tbl file path")]
     output: PathBuf,
+
+    #[arg(long, value_enum, default_value = "auto", help = "High-level psychovisual tuning profile (auto, film, clean, anime, screen, hdr)")]
+    tune: TuneProfile,
+
+    #[arg(long, value_enum, default_value = "auto", help = "High-level grain policy (auto, hybrid, preserve, synthesize, off)")]
+    grain: GrainPolicy,
+
+    #[arg(long, value_enum, default_value = "auto", help = "Source compression artifact repair mode (auto, off, deblock, deband, full)")]
+    source_repair: SourceRepairMode,
 
     #[arg(long, value_enum, help = "Force content type classification (2d, 3d, live_action)")]
     force_type: Option<ContentType>,
@@ -65,7 +68,7 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2), help = "Digital noise tuning (1: Transparent digital, 2: Balanced 70mm hybrid). Only valid when --no-noise-bias is 0")]
     tune_grain_noise_digital: Option<u8>,
 
-    #[arg(long, value_enum, default_value = "on", help = "Advanced Mutagen spectral/NLM/MAD analysis module (on/off)")]
+    #[arg(long, value_enum, default_value = "on", help = "Advanced Mutagen spectral/NLM/MAD/Daala analysis module (on/off)")]
     mutagen: MutagenState,
 
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=2), help = "Bypass content-type bias & lock intensity on tuned grain (1: Lock both [default], 2: Lock force-type only, allow intensity, 0: Disabled)")]
@@ -77,14 +80,20 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64), conflicts_with = "iso", help = "Av1an-compatible photon noise level 1..64 (maps to ISO = value * 100)")]
     photon_noise: Option<u8>,
 
-    #[arg(long, value_enum, default_value = "auto", help = "Transfer curve for ISO photon noise (auto, sdr, pq, hlg)")]
+    #[arg(long, value_enum, default_value = "auto", help = "Transfer curve for ISO & HDR psychovisual scaling (auto, sdr, pq, hlg)")]
     transfer: TransferCurve,
 
     #[arg(long, value_enum, default_value = "auto", help = "Input color range (auto, limited, full)")]
     color_range: ColorRange,
 
-    #[arg(long, default_value_t = 0.0, value_parser = clap::value_parser!(f32), help = "Percentage (0.0..100.0) of film grain retained after auto-degraining")]
-    grain_retain: f32,
+    #[arg(long, value_enum, default_value = "auto", help = "Chroma grain synthesis policy (auto, on, off)")]
+    grain_chroma: GrainChromaMode,
+
+    #[arg(long, default_value_t = 1337, help = "Deterministic global PRNG seed for reproducible grain synthesis")]
+    grain_seed: u16,
+
+    #[arg(long, value_parser = clap::value_parser!(f32), help = "Percentage (0.0..100.0) of film grain retained after auto-degraining")]
+    grain_retain: Option<f32>,
 
     #[arg(long, value_enum, default_value = "complement", help = "FGS balance mode (complement: RMS variance match, linear: 1-r, full: 100% detected)")]
     fgs_balance: FgsBalanceMode,
@@ -92,16 +101,16 @@ struct Args {
     #[arg(long, help = "Native zero-dependency Rust auto-denoised/degrained Y4M output path (use '-' for stdout pipe)")]
     output_y4m: Option<PathBuf>,
 
-    #[arg(long, default_value_t = 1.0, help = "MCTF + Bilateral denoiser strength multiplier (1.0 = full automatic, 0.5 = gentle, 0.0 = off)")]
+    #[arg(long, default_value_t = 1.0, help = "MCTF + Directional Bilateral denoiser strength (1.0 = full auto, 0.5 = gentle, 0.0 = off)")]
     denoise_strength: f32,
 
-    #[arg(long, default_value_t = 1.0, help = "Scharr edge & fine texture protection scale in native denoiser (higher preserves more detail)")]
+    #[arg(long, alias = "adv-detail-protect", default_value_t = 1.0, help = "Daala/Scharr edge & texture protection scale (higher preserves more detail)")]
     denoise_detail_protect: f32,
 
     #[arg(long, help = "Disable 3x3 spatial mosquito/impulse clamp in native denoiser")]
     no_spatial_clamp: bool,
 
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help = "Enable Scharr line-art edge protection in native Rust denoiser")]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help = "Enable Scharr line-art protection in native Rust denoiser")]
     protect_lines: bool,
 
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help = "Enable 4x4 Bayer dithering when encoding denoised Y4M output")]
@@ -128,6 +137,9 @@ struct Args {
     #[arg(long, help = "Directory to generate ct_svt_fgs_bridge.h C integration header for libSvtAv1Enc 4.3.0+")]
     emit_svt_c_bridge: Option<PathBuf>,
 
+    #[arg(long, help = "Export per-frame FramePriors diagnostic JSONL (Invariant I inspection)")]
+    export_priors: Option<PathBuf>,
+
     #[arg(long, help = "Export per-scene telemetry JSON for VapourSynth plugin")]
     export_vs_profile: Option<PathBuf>,
 
@@ -135,11 +147,17 @@ struct Args {
     emit_vs_plugin: Option<PathBuf>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_entry_for_profile(
+    scene_id: usize,
     start_f: usize,
     end_f: usize,
     prof: &GrainProfile,
     args: &Args,
+    eff_tune_grain: bool,
+    eff_fg_full: bool,
+    eff_forced_full: bool,
+    grain_off: bool,
     content_type: ContentType,
     digital_noise_mode: Option<u8>,
     target_iso: Option<u32>,
@@ -150,21 +168,51 @@ fn build_entry_for_profile(
     width: usize,
     height: usize,
 ) -> FgsTableEntry {
-    let seed = rand_seed(start_f);
+    let seed = deterministic_grain_seed(args.grain_seed, scene_id, start_f);
+    let restricted_range = effective_range != ColorRange::Full;
 
-    if args.fg_search_full || (args.tune_grain && !args.forced_fg_search_full) {
+    if grain_off {
+        return FgsTableEntry {
+            start_frame: start_f,
+            end_frame: end_f,
+            apply_grain: false,
+            update_grain: true,
+            lag: 0,
+            ar_coeffs_y: vec![],
+            ar_coeffs_cb: vec![0],
+            ar_coeffs_cr: vec![0],
+            points_sy: vec![],
+            points_cb: vec![],
+            points_cr: vec![],
+            chroma_scaling_from_luma: true,
+            clip_to_restricted_range: restricted_range,
+            scale: 1.0,
+            seed,
+        };
+    }
+
+    if eff_fg_full || (eff_tune_grain && !eff_forced_full) {
         if prof.avg_sigma >= 1.15 || digital_noise_mode.is_some() {
             let iso_boost = if args.force_bypass == 1 {
                 1.0
             } else {
                 target_iso.map(|i| (i as f32 / 100.0).sqrt()).unwrap_or(1.0)
             };
+            let ar_len_c = 2 * (prof.lag as usize) * ((prof.lag as usize) + 1) + 1;
             return FgsTableEntry {
                 start_frame: start_f,
                 end_frame: end_f,
+                apply_grain: true,
+                update_grain: true,
                 lag: prof.lag,
                 ar_coeffs_y: prof.ar_coeffs_y.clone(),
+                ar_coeffs_cb: vec![0; ar_len_c],
+                ar_coeffs_cr: vec![0; ar_len_c],
                 points_sy: prof.profile_sy.clone(),
+                points_cb: prof.profile_cb.clone(),
+                points_cr: prof.profile_cr.clone(),
+                chroma_scaling_from_luma: prof.chroma_scaling_from_luma,
+                clip_to_restricted_range: restricted_range,
                 scale: effective_tune_intensity * retention_scale * iso_boost,
                 seed,
             };
@@ -181,24 +229,43 @@ fn build_entry_for_profile(
             effective_range,
             pure_digital,
         );
+        let ar_len_c = 2 * (lag as usize) * ((lag as usize) + 1) + 1;
         return FgsTableEntry {
             start_frame: start_f,
             end_frame: end_f,
+            apply_grain: true,
+            update_grain: true,
             lag,
             ar_coeffs_y: ar_coeffs,
+            ar_coeffs_cb: vec![0; ar_len_c],
+            ar_coeffs_cr: vec![0; ar_len_c],
             points_sy: iso_sy,
+            points_cb: vec![],
+            points_cr: vec![],
+            chroma_scaling_from_luma: true,
+            clip_to_restricted_range: restricted_range,
             scale: args.intensity * retention_scale,
             seed,
         };
     }
 
-    let (lag, ar_coeffs, subtle_sy) = get_subtle_70mm_profile(content_type, prof.mean_luma, effective_range);
+    let (lag, ar_coeffs, subtle_sy) =
+        get_subtle_70mm_profile(content_type, prof.mean_luma, effective_range);
+    let ar_len_c = 2 * (lag as usize) * ((lag as usize) + 1) + 1;
     FgsTableEntry {
         start_frame: start_f,
         end_frame: end_f,
+        apply_grain: true,
+        update_grain: true,
         lag,
         ar_coeffs_y: ar_coeffs,
+        ar_coeffs_cb: vec![0; ar_len_c],
+        ar_coeffs_cr: vec![0; ar_len_c],
         points_sy: subtle_sy,
+        points_cb: vec![],
+        points_cr: vec![],
+        chroma_scaling_from_luma: true,
+        clip_to_restricted_range: restricted_range,
         scale: args.intensity * retention_scale,
         seed,
     }
@@ -240,7 +307,11 @@ fn smooth_profile(window: &mut VecDeque<GrainProfile>, current: GrainProfile, ma
         lag: current.lag,
         ar_coeffs_y: current.ar_coeffs_y,
         profile_sy: current.profile_sy,
+        profile_cb: current.profile_cb,
+        profile_cr: current.profile_cr,
+        chroma_scaling_from_luma: current.chroma_scaling_from_luma,
         avg_sigma: window.iter().map(|p| p.avg_sigma).sum::<f32>() / len_f,
+        chroma_sigma: window.iter().map(|p| p.chroma_sigma).sum::<f32>() / len_f,
         unwanted_noise_sigma: window.iter().map(|p| p.unwanted_noise_sigma).sum::<f32>() / len_f,
         blockiness: window.iter().map(|p| p.blockiness).sum::<f32>() / len_f,
         mean_luma: window.iter().map(|p| p.mean_luma).sum::<f32>() / len_f,
@@ -262,7 +333,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input_path = args.input.as_ref().ok_or("Input path (-i / --input) is required")?;
 
-    if args.grain_retain < 0.0 || args.grain_retain > 100.0 {
+    // Resolve two-layer progressive UX policies (--tune, --grain) alongside explicit overrides
+    let (eff_tune_grain, eff_fg_full, eff_forced_full, default_retain, grain_off) = match args.grain {
+        GrainPolicy::Hybrid => (true, true, args.forced_fg_search_full, 50.0, false),
+        GrainPolicy::Preserve => (false, false, false, 100.0, true),
+        GrainPolicy::Synthesize => (true, true, false, 0.0, false),
+        GrainPolicy::Off => (false, false, false, 0.0, true),
+        GrainPolicy::Auto => {
+            if args.tune == TuneProfile::Screen || args.tune == TuneProfile::Clean {
+                (args.tune_grain, args.fg_search_full, args.forced_fg_search_full, 0.0, !args.tune_grain && !args.forced_fg_search_full && args.iso.is_none() && args.photon_noise.is_none())
+            } else {
+                (args.tune_grain, args.fg_search_full, args.forced_fg_search_full, 0.0, false)
+            }
+        }
+    };
+
+    let eff_grain_retain = args.grain_retain.unwrap_or(default_retain);
+    if !(0.0..=100.0).contains(&eff_grain_retain) {
         eprintln!("[-] Error: --grain-retain must be between 0.0 and 100.0.");
         std::process::exit(1);
     }
@@ -278,8 +365,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    if args.lookahead.is_some() && !args.fg_search_full && !args.forced_fg_search_full {
-        eprintln!("[-] Error: --lookahead requires either --fg-search-full or --forced-fg-search-full.");
+    if args.lookahead.is_some() && !eff_fg_full && !eff_forced_full {
+        eprintln!("[-] Error: --lookahead requires --fg-search-full, --forced-fg-search-full, or --grain hybrid/synthesize.");
         std::process::exit(1);
     }
 
@@ -288,13 +375,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    let eff_denoise_strength = if args.tune == TuneProfile::Screen || args.grain == GrainPolicy::Preserve {
+        0.0
+    } else {
+        args.denoise_strength
+    };
+
+    let eff_protect_lines = match args.tune {
+        TuneProfile::Anime => true,
+        _ => args.protect_lines,
+    };
+
     let target_iso: Option<u32> = args.iso.or_else(|| args.photon_noise.map(|n| (n as u32) * 100));
 
-    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v2.3.0 (Modular Apache-2.0)...");
+    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.0 (Pre-Prometheus Public Release | Apache-2.0)...");
     let mut stream = Y4mStream::from_input(input_path)?;
+    let is_monochrome = stream.subsampling == ChromaSubsampling::Gray;
 
     let effective_transfer = match args.transfer {
-        TransferCurve::Auto => stream.detected_transfer,
+        TransferCurve::Auto => {
+            if args.tune == TuneProfile::Hdr && stream.detected_transfer == TransferCurve::Sdr {
+                TransferCurve::Pq
+            } else {
+                stream.detected_transfer
+            }
+        }
         other => other,
     };
     let effective_range = match args.color_range {
@@ -318,31 +423,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("    - ISO Photon-Noise Active: ISO {}", iso_val);
     }
 
-    let retention_scale = compute_fgs_retention_scale(args.grain_retain, args.fgs_balance);
-    if args.grain_retain > 0.0 || args.output_y4m.is_some() || args.export_vs_profile.is_some() {
+    let retention_scale = compute_fgs_retention_scale(eff_grain_retain, args.fgs_balance);
+    if eff_grain_retain > 0.0 || args.output_y4m.is_some() || args.export_vs_profile.is_some() {
         eprintln!(
-            "    - Grain Retention: {:.1}% | FGS Balance: {:?} (FGS Scale: {:.3}) | Denoise Strength: {:.2}x",
-            args.grain_retain, args.fgs_balance, retention_scale, args.denoise_strength
+            "    - Tune: {:?} | Grain Policy: {:?} | Retention: {:.1}% | FGS Scale: {:.3} | Denoise: {:.2}x",
+            args.tune, args.grain, eff_grain_retain, retention_scale, eff_denoise_strength
         );
     }
 
-    let mutagen_engine = MutagenEngine::new(args.no_noise_bias == 1, digital_noise_mode);
+    let mutagen_engine = MutagenEngine::new(
+        args.no_noise_bias == 1,
+        digital_noise_mode,
+        effective_transfer,
+        args.grain_chroma,
+    );
     if args.mutagen == MutagenState::Off {
         eprintln!("[!] WARNING: Mutagen module is OFF. Using fallback analysis.");
     }
 
-    let is_tuning_active = args.tune_grain || digital_noise_mode.is_some();
-    let mut content_type_opt = args.force_type;
+    let is_tuning_active = eff_tune_grain || digital_noise_mode.is_some();
+    let mut content_type_opt = match args.force_type {
+        Some(ct) => Some(ct),
+        None => match args.tune {
+            TuneProfile::Anime => Some(ContentType::TwoD),
+            TuneProfile::Film | TuneProfile::Hdr => Some(ContentType::LiveAction),
+            _ => None,
+        },
+    };
     let lookahead_window = args.lookahead.unwrap_or(0);
 
     let mut entries: Vec<FgsTableEntry> = Vec::new();
     let mut vs_telemetry: Vec<VsSceneTelemetry> = Vec::new();
+    let mut priors_log: Vec<FramePriors> = Vec::new();
     let mut lookahead_queue: VecDeque<GrainProfile> = VecDeque::new();
 
     if let Some(ref y4m_out_path) = args.output_y4m {
         eprintln!(
-            "[*] Native Rust MCTF + Bilateral Denoiser (Strength: {:.2}x, Detail Protect: {:.2}x, Dither: {}) -> {}",
-            args.denoise_strength, args.denoise_detail_protect, args.dither, y4m_out_path.display()
+            "[*] Native Rust Daala-Guided MCTF + Directional Bilateral Denoiser -> {}",
+            y4m_out_path.display()
         );
         let mut y4m_writer = Y4mWriter::create(y4m_out_path, &stream.raw_header_line, stream.bit_depth, args.dither)?;
 
@@ -353,9 +471,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let mut scene_detector = SceneDetector::new(12, 300);
-        let mut ring: VecDeque<(usize, YuvFrame, usize)> = VecDeque::new();
-        let mut scene_bounds: HashMap<usize, (usize, usize)> = HashMap::new();
-        let mut scene_profiles: HashMap<usize, GrainProfile> = HashMap::new();
+        // Deterministic BTreeMap (Invariant V)
+        let mut ring: VecDeque<(usize, YuvFrame, usize, bool, f32)> = VecDeque::new();
+        let mut scene_bounds: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        let mut scene_profiles: BTreeMap<usize, GrainProfile> = BTreeMap::new();
         let mut current_scene_id = 0usize;
         let mut eof_reached = false;
         let mut next_frame_idx = 0usize;
@@ -368,10 +487,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     auto
                 });
 
+                let trans = scene_detector.evaluate_frame(&frame.y, stream.width, stream.height, next_frame_idx);
                 let is_cut = if let Some(ref scenes) = provided_scenes {
                     scenes.iter().any(|s| s.start_frame == next_frame_idx && next_frame_idx > 0)
                 } else {
-                    scene_detector.check_scenecut(&frame.y, stream.width, stream.height, next_frame_idx)
+                    trans.is_scenecut
                 };
 
                 if is_cut {
@@ -393,14 +513,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctype
                     };
                     let prof = if args.mutagen == MutagenState::On {
-                        mutagen_engine.analyze_frame(&frame.y, None, None, stream.width, stream.height, analysis_ctype)
+                        mutagen_engine.analyze_frame(&frame.y, Some(&frame), None, None, stream.width, stream.height, analysis_ctype)
                     } else {
                         fallback_analyze_frame(&frame.y, stream.width, stream.height)
                     };
                     scene_profiles.insert(current_scene_id, smooth_profile(&mut lookahead_queue, prof, lookahead_window));
                 }
 
-                ring.push_back((next_frame_idx, frame, current_scene_id));
+                ring.push_back((next_frame_idx, frame, current_scene_id, trans.is_duplicate, trans.fade_dc_offset));
                 next_frame_idx += 1;
             } else {
                 eof_reached = true;
@@ -420,10 +540,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while center_pos < ring.len() {
             while ring.len() - center_pos <= 2 && !eof_reached {
                 if let Some(frame) = stream.read_next_yuv_frame() {
+                    let trans = scene_detector.evaluate_frame(&frame.y, stream.width, stream.height, next_frame_idx);
                     let is_cut = if let Some(ref scenes) = provided_scenes {
                         scenes.iter().any(|s| s.start_frame == next_frame_idx && next_frame_idx > 0)
                     } else {
-                        scene_detector.check_scenecut(&frame.y, stream.width, stream.height, next_frame_idx)
+                        trans.is_scenecut
                     };
 
                     if is_cut {
@@ -442,21 +563,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let prev_y = ring.back().filter(|r| r.2 == current_scene_id).map(|r| r.1.y.as_slice());
                         let mf = prev_y.map(|p| estimate_motion_field(&frame.y, p, stream.width, stream.height, 16));
                         let prof = if args.mutagen == MutagenState::On {
-                            mutagen_engine.analyze_frame(&frame.y, prev_y, mf.as_ref(), stream.width, stream.height, analysis_ctype)
+                            mutagen_engine.analyze_frame(&frame.y, Some(&frame), prev_y, mf.as_ref(), stream.width, stream.height, analysis_ctype)
                         } else {
                             fallback_analyze_frame(&frame.y, stream.width, stream.height)
                         };
                         scene_profiles.insert(current_scene_id, smooth_profile(&mut lookahead_queue, prof, lookahead_window));
                     }
 
-                    ring.push_back((next_frame_idx, frame, current_scene_id));
+                    ring.push_back((next_frame_idx, frame, current_scene_id, trans.is_duplicate, trans.fade_dc_offset));
                     next_frame_idx += 1;
                 } else {
                     eof_reached = true;
                 }
             }
 
-            let (c_idx, ref c_frame, c_sid) = ring[center_pos];
+            let (c_idx, ref c_frame, c_sid, is_dup, fade_dc) = ring[center_pos];
             let get_same_scene = |offset: isize| -> Option<&YuvFrame> {
                 let pos = center_pos as isize + offset;
                 if pos >= 0 && (pos as usize) < ring.len() && ring[pos as usize].2 == c_sid {
@@ -475,19 +596,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ];
 
             let prof_ref = &scene_profiles[&c_sid];
-            let cleaned_frame = denoise_and_degrain_frame(
+            let (cleaned_frame, priors) = denoise_and_degrain_frame(
                 &neighbors,
                 prof_ref,
-                args.grain_retain,
-                args.protect_lines,
-                args.denoise_strength,
+                c_idx as u64,
+                eff_grain_retain,
+                eff_protect_lines,
+                eff_denoise_strength,
                 args.denoise_detail_protect,
                 !args.no_spatial_clamp,
+                effective_transfer,
+                args.source_repair,
+                is_dup,
+                fade_dc,
             );
             y4m_writer.write_frame(&cleaned_frame)?;
+            if args.export_priors.is_some() {
+                priors_log.push(priors);
+            }
 
             if c_idx % 120 == 0 {
-                eprintln!("    - MCTF Denoised & Emitted Frame {} (Scene {})", c_idx, c_sid + 1);
+                eprintln!(
+                    "    - MCTF Emitted Frame {} (Scene {}{})",
+                    c_idx,
+                    c_sid + 1,
+                    if is_dup { ", dup" } else { "" }
+                );
             }
 
             if center_pos >= 2 {
@@ -497,13 +631,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        for sid in 0..=current_scene_id {
-            if let (Some(&(s_f, e_f)), Some(prof)) = (scene_bounds.get(&sid), scene_profiles.get(&sid)) {
+        for (&sid, &(s_f, e_f)) in &scene_bounds {
+            if let Some(prof) = scene_profiles.get(&sid) {
                 entries.push(build_entry_for_profile(
+                    sid,
                     s_f,
                     e_f,
                     prof,
                     &args,
+                    eff_tune_grain,
+                    eff_fg_full,
+                    eff_forced_full,
+                    grain_off,
                     content_type,
                     digital_noise_mode,
                     target_iso,
@@ -514,18 +653,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(s_f, e_f, prof, args.denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(s_f, e_f, prof, eff_denoise_strength));
             }
         }
 
         y4m_writer.flush()?;
-    } else if args.fg_search_full || args.forced_fg_search_full {
-        let first_frame = stream.read_next_luma_only().ok_or("Failed to read initial luma frame")?;
-        let content_type = if let Some(forced) = args.force_type {
-            eprintln!("[*] Content type forced by user: {:?}", forced);
-            forced
+    } else if eff_fg_full || eff_forced_full {
+        let first_frame = stream.read_next_yuv_frame().ok_or("Failed to read initial frame")?;
+        let content_type = if let Some(ct) = content_type_opt {
+            eprintln!("[*] Content type forced/tuned: {:?}", ct);
+            ct
         } else {
-            let auto = classify_frame_auto(&first_frame, stream.width, stream.height);
+            let auto = classify_frame_auto(&first_frame.y, stream.width, stream.height);
             eprintln!("[*] Content type auto-detected: {:?}", auto);
             auto
         };
@@ -569,25 +708,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let curr_frame = if stream.current_frame == 0 && mid_point == 0 {
                     first_frame.clone()
-                } else if let Some(f) = stream.read_next_luma_only() {
+                } else if let Some(f) = stream.read_next_yuv_frame() {
                     f
                 } else {
                     break;
                 };
 
-                let mf = prev_opt.as_ref().map(|p| estimate_motion_field(&curr_frame, p, stream.width, stream.height, 16));
+                let mf = prev_opt.as_ref().map(|p| estimate_motion_field(&curr_frame.y, p, stream.width, stream.height, 16));
                 let raw_prof = if args.mutagen == MutagenState::On {
-                    mutagen_engine.analyze_frame(&curr_frame, prev_opt.as_deref(), mf.as_ref(), stream.width, stream.height, analysis_ctype)
+                    mutagen_engine.analyze_frame(&curr_frame.y, Some(&curr_frame), prev_opt.as_deref(), mf.as_ref(), stream.width, stream.height, analysis_ctype)
                 } else {
-                    fallback_analyze_frame(&curr_frame, stream.width, stream.height)
+                    fallback_analyze_frame(&curr_frame.y, stream.width, stream.height)
                 };
 
                 let prof = smooth_profile(&mut lookahead_queue, raw_prof, lookahead_window);
                 entries.push(build_entry_for_profile(
+                    idx,
                     seg.start_frame,
                     seg.end_frame,
                     &prof,
                     &args,
+                    eff_tune_grain,
+                    eff_fg_full,
+                    eff_forced_full,
+                    grain_off,
                     content_type,
                     digital_noise_mode,
                     target_iso,
@@ -598,7 +742,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, args.denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, eff_denoise_strength));
 
                 if idx % 10 == 0 || idx == segments.len() - 1 {
                     eprintln!(
@@ -617,35 +761,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             eprintln!("[*] Running single-pass native scene detector (no --scenes provided)...");
             let mut scene_detector = SceneDetector::new(12, 300);
-            scene_detector.check_scenecut(&first_frame, stream.width, stream.height, 0);
+            scene_detector.evaluate_frame(&first_frame.y, stream.width, stream.height, 0);
 
             let mut scene_start = 0usize;
-            let mut prev_luma = first_frame.clone();
-            let mut scene_mid_pair: Option<(Vec<f32>, Vec<f32>)> = Some((first_frame.clone(), first_frame));
+            let mut prev_luma = first_frame.y.clone();
+            let mut scene_mid_pair: Option<(Vec<f32>, YuvFrame)> = Some((first_frame.y.clone(), first_frame));
             let mut frame_idx = 1usize;
 
-            while let Some(curr_luma) = stream.read_next_luma_only() {
-                let is_cut = scene_detector.check_scenecut(&curr_luma, stream.width, stream.height, frame_idx);
+            while let Some(curr_yuv) = stream.read_next_yuv_frame() {
+                let trans = scene_detector.evaluate_frame(&curr_yuv.y, stream.width, stream.height, frame_idx);
 
                 if frame_idx.saturating_sub(scene_start) == 24 || scene_mid_pair.is_none() {
-                    scene_mid_pair = Some((prev_luma.clone(), curr_luma.clone()));
+                    scene_mid_pair = Some((prev_luma.clone(), curr_yuv.clone()));
                 }
 
-                if is_cut {
-                    let (ref p_frame, ref c_frame) = scene_mid_pair.as_ref().unwrap();
-                    let mf = estimate_motion_field(c_frame, p_frame, stream.width, stream.height, 16);
+                if trans.is_scenecut {
+                    let (ref p_frame, ref c_yuv) = scene_mid_pair.as_ref().unwrap();
+                    let mf = estimate_motion_field(&c_yuv.y, p_frame, stream.width, stream.height, 16);
                     let raw_prof = if args.mutagen == MutagenState::On {
-                        mutagen_engine.analyze_frame(c_frame, Some(p_frame.as_slice()), Some(&mf), stream.width, stream.height, analysis_ctype)
+                        mutagen_engine.analyze_frame(&c_yuv.y, Some(c_yuv), Some(p_frame.as_slice()), Some(&mf), stream.width, stream.height, analysis_ctype)
                     } else {
-                        fallback_analyze_frame(c_frame, stream.width, stream.height)
+                        fallback_analyze_frame(&c_yuv.y, stream.width, stream.height)
                     };
 
+                    let sid = entries.len();
                     let prof = smooth_profile(&mut lookahead_queue, raw_prof, lookahead_window);
                     entries.push(build_entry_for_profile(
+                        sid,
                         scene_start,
                         frame_idx,
                         &prof,
                         &args,
+                        eff_tune_grain,
+                        eff_fg_full,
+                        eff_forced_full,
+                        grain_off,
                         content_type,
                         digital_noise_mode,
                         target_iso,
@@ -656,7 +806,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stream.width,
                         stream.height,
                     ));
-                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
+                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
 
                     eprintln!(
                         "    - Native Scene {} [{}..{}]: Luma={:.1} | Grain={:.2} | Lag={}",
@@ -672,24 +822,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     scene_mid_pair = None;
                 }
 
-                prev_luma = curr_luma;
+                prev_luma = curr_yuv.y;
                 frame_idx += 1;
             }
 
             if scene_start < frame_idx {
-                let (ref p_frame, ref c_frame) = scene_mid_pair.unwrap_or_else(|| (prev_luma.clone(), prev_luma));
-                let mf = estimate_motion_field(c_frame, p_frame, stream.width, stream.height, 16);
+                let (ref p_frame, ref c_yuv) = scene_mid_pair.unwrap_or_else(|| {
+                    let dummy = YuvFrame {
+                        width: stream.width,
+                        height: stream.height,
+                        chroma_width: stream.chroma_width,
+                        chroma_height: stream.chroma_height,
+                        bit_depth: stream.bit_depth,
+                        subsampling: stream.subsampling,
+                        y: prev_luma.clone(),
+                        u: vec![],
+                        v: vec![],
+                    };
+                    (prev_luma.clone(), dummy)
+                });
+                let mf = estimate_motion_field(&c_yuv.y, p_frame, stream.width, stream.height, 16);
                 let raw_prof = if args.mutagen == MutagenState::On {
-                    mutagen_engine.analyze_frame(c_frame, Some(p_frame.as_slice()), Some(&mf), stream.width, stream.height, analysis_ctype)
+                    mutagen_engine.analyze_frame(&c_yuv.y, Some(c_yuv), Some(p_frame.as_slice()), Some(&mf), stream.width, stream.height, analysis_ctype)
                 } else {
-                    fallback_analyze_frame(c_frame, stream.width, stream.height)
+                    fallback_analyze_frame(&c_yuv.y, stream.width, stream.height)
                 };
+                let sid = entries.len();
                 let prof = smooth_profile(&mut lookahead_queue, raw_prof, lookahead_window);
                 entries.push(build_entry_for_profile(
+                    sid,
                     scene_start,
                     frame_idx,
                     &prof,
                     &args,
+                    eff_tune_grain,
+                    eff_fg_full,
+                    eff_forced_full,
+                    grain_off,
                     content_type,
                     digital_noise_mode,
                     target_iso,
@@ -700,19 +869,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
             }
         }
     } else {
         eprintln!("[*] Generating fast static global FGS table...");
-        let frame0 = stream.read_next_luma_only().ok_or("Failed to read frame 0")?;
-        let frame1_opt = stream.read_next_luma_only();
+        let frame0 = stream.read_next_yuv_frame().ok_or("Failed to read frame 0")?;
+        let frame1_opt = stream.read_next_yuv_frame();
 
-        let content_type = if let Some(forced) = args.force_type {
-            eprintln!("[*] Content type forced by user: {:?}", forced);
-            forced
+        let content_type = if let Some(ct) = content_type_opt {
+            eprintln!("[*] Content type forced/tuned: {:?}", ct);
+            ct
         } else {
-            let auto = classify_frame_auto(&frame0, stream.width, stream.height);
+            let auto = classify_frame_auto(&frame0.y, stream.width, stream.height);
             eprintln!("[*] Content type auto-detected: {:?}", auto);
             auto
         };
@@ -724,22 +893,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (content_type, args.intensity)
         };
 
-        let mf = frame1_opt.as_ref().map(|f1| estimate_motion_field(f1, &frame0, stream.width, stream.height, 16));
+        let mf = frame1_opt.as_ref().map(|f1| estimate_motion_field(&f1.y, &frame0.y, stream.width, stream.height, 16));
         let prof = if args.mutagen == MutagenState::On {
             if let Some(ref f1) = frame1_opt {
-                mutagen_engine.analyze_frame(f1, Some(&frame0), mf.as_ref(), stream.width, stream.height, analysis_ctype)
+                mutagen_engine.analyze_frame(&f1.y, Some(f1), Some(&frame0.y), mf.as_ref(), stream.width, stream.height, analysis_ctype)
             } else {
-                mutagen_engine.analyze_frame(&frame0, None, None, stream.width, stream.height, analysis_ctype)
+                mutagen_engine.analyze_frame(&frame0.y, Some(&frame0), None, None, stream.width, stream.height, analysis_ctype)
             }
         } else {
-            fallback_analyze_frame(&frame0, stream.width, stream.height)
+            fallback_analyze_frame(&frame0.y, stream.width, stream.height)
         };
 
         let entry = build_entry_for_profile(
             0,
+            0,
             usize::MAX,
             &prof,
             &args,
+            eff_tune_grain,
+            eff_fg_full,
+            eff_forced_full,
+            grain_off,
             content_type,
             digital_noise_mode,
             target_iso,
@@ -750,7 +924,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stream.width,
             stream.height,
         );
-        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, args.denoise_strength));
+        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, eff_denoise_strength));
         entries.push(entry);
     }
 
@@ -760,7 +934,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.time_unit
     };
 
-    write_filmgrn1_table(&args.output, &entries, effective_time_unit, stream.fps_num, stream.fps_den)?;
+    write_filmgrn1_table(
+        &args.output,
+        &entries,
+        effective_time_unit,
+        stream.fps_num,
+        stream.fps_den,
+        is_monochrome,
+    )?;
     eprintln!("[✓] FGS table ({:?}) written to: {}", effective_time_unit, args.output.display());
 
     if args.emit_chunk_tables.is_some() || args.emit_av1an_zones.is_some() {
@@ -775,18 +956,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.av1an_encoder,
             &entries,
             args.zone_merge_threshold,
-            stream.fps_num,
-            stream.fps_den,
+            is_monochrome,
         )?;
-
-        eprintln!(
-            "[✓] Emitted {} merged t=0 zone tables into: {}",
-            zone_count,
-            chunk_dir.display()
-        );
+        eprintln!("[✓] Emitted {} merged zone tables into: {}", zone_count, chunk_dir.display());
         if let Some(ref zp) = args.emit_av1an_zones {
             eprintln!(
-                "[✓] Av1an zones file written to: {} (Pass via `av1an --zones {}` WITHOUT --fgs-table inside -v)",
+                "[✓] Av1an zones file written to: {} (pass via `av1an --zones {}` WITHOUT --fgs-table inside -v)",
                 zp.display(),
                 zp.display()
             );
@@ -794,17 +969,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(ref events_path) = args.emit_fgs_events {
-        write_fgs_events_jsonl(events_path, &entries, stream.bit_depth)?;
+        write_fgs_events_jsonl(events_path, &entries, stream.bit_depth, is_monochrome)?;
         eprintln!("[✓] SVT-AV1 FILM_GRAIN_EVENT JSONL written to: {}", events_path.display());
     }
 
     if let Some(ref bridge_dir) = args.emit_svt_c_bridge {
-        write_svt_c_bridge(bridge_dir, &entries, stream.bit_depth)?;
+        write_svt_c_bridge(bridge_dir, &entries, stream.bit_depth, is_monochrome)?;
         eprintln!("[✓] SVT-AV1 4.3.0+ C Bridge header written to: {}/ct_svt_fgs_bridge.h", bridge_dir.display());
     }
 
+    if let Some(ref priors_path) = args.export_priors {
+        write_frame_priors_jsonl(priors_path, &priors_log)?;
+        eprintln!("[✓] Prometheus FramePriors diagnostics written to: {}", priors_path.display());
+    }
+
     if let Some(ref vs_prof_path) = args.export_vs_profile {
-        write_vs_telemetry_json(vs_prof_path, args.grain_retain, args.fgs_balance, &vs_telemetry)?;
+        write_vs_telemetry_json(vs_prof_path, eff_grain_retain, args.fgs_balance, &vs_telemetry)?;
         eprintln!("[✓] VapourSynth telemetry exported to: {}", vs_prof_path.display());
     }
 

@@ -1,11 +1,18 @@
 use crate::mutagen::default_70mm_ar_coeffs;
-use crate::types::{Av1anEncoder, FgsBalanceMode, FgsTableEntry, TimeUnitMode, VsSceneTelemetry};
+use crate::types::{
+    Av1anEncoder, FgsBalanceMode, FgsTableEntry, FramePriors, TimeUnitMode, VsSceneTelemetry,
+};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-pub fn rand_seed(salt: usize) -> u16 {
-    let mut x = salt.wrapping_add(0x9E3779B97F4A7C15);
+/// Deterministic SplitMix64 PRNG derived strictly from (global_seed, scene_id, frame_idx)
+/// guaranteeing bit-exact reproducibility across threads (Invariant V).
+pub fn deterministic_grain_seed(global_seed: u16, scene_id: usize, frame_idx: usize) -> u16 {
+    let mut x = (global_seed as u64)
+        .wrapping_mul(0x9E3779B97F4A7C15)
+        ^ (scene_id as u64).wrapping_mul(0xBF58476D1CE4E5B9)
+        ^ (frame_idx as u64).wrapping_mul(0x94D049BB133111EB);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
     ((x ^ (x >> 31)) % 64000 + 1000) as u16
@@ -26,25 +33,70 @@ pub fn compute_fgs_retention_scale(grain_retain_pct: f32, balance_mode: FgsBalan
     }
 }
 
-/// Computes a duration-weighted global FGS entry across all analyzed scenes so
-/// global-mode tables accurately represent the entire feature rather than Scene 0 alone.
-fn aggregate_global_entry(entries: &[FgsTableEntry]) -> FgsTableEntry {
-    if entries.len() == 1 {
-        return entries[0].clone();
+/// Enforces AV1 Invariant IV syntactic constraints on scaling points and chroma rules.
+fn sanitize_points(pts: &[(u8, u8)], scale: f32, max_count: usize) -> Vec<(u8, u8)> {
+    let mut out: Vec<(u8, u8)> = Vec::with_capacity(max_count);
+    let mut prev_x: Option<u8> = None;
+
+    for &(x, v) in pts.iter().take(max_count) {
+        if let Some(px) = prev_x {
+            if x <= px {
+                continue;
+            }
+        }
+        let sv = ((v as f32) * scale).round().clamp(1.0, 255.0) as u8;
+        out.push((x, sv));
+        prev_x = Some(x);
+    }
+    out
+}
+
+pub fn sanitize_fgs_entry(e: &FgsTableEntry, is_monochrome: bool) -> FgsTableEntry {
+    let mut out = e.clone();
+    out.lag = out.lag.min(3);
+    out.points_sy = sanitize_points(&e.points_sy, e.scale, 14);
+    out.scale = 1.0;
+
+    if is_monochrome || out.chroma_scaling_from_luma || out.points_sy.is_empty() {
+        out.points_cb.clear();
+        out.points_cr.clear();
+        if is_monochrome {
+            out.chroma_scaling_from_luma = false;
+        }
+    } else {
+        out.points_cb = sanitize_points(&e.points_cb, e.scale, 10);
+        out.points_cr = sanitize_points(&e.points_cr, e.scale, 10);
     }
 
-    let mut total_weight = 0.0f64;
-    let mut lag_votes = [0.0f64; 4];
+    let expected_y = 2 * (out.lag as usize) * ((out.lag as usize) + 1);
+    if out.ar_coeffs_y.len() != expected_y {
+        out.ar_coeffs_y = default_70mm_ar_coeffs(out.lag);
+    }
+    let expected_c = expected_y + 1;
+    if out.ar_coeffs_cb.len() != expected_c {
+        out.ar_coeffs_cb = vec![0; expected_c];
+    }
+    if out.ar_coeffs_cr.len() != expected_c {
+        out.ar_coeffs_cr = vec![0; expected_c];
+    }
+    out
+}
 
+fn aggregate_global_entry(entries: &[FgsTableEntry], is_monochrome: bool) -> FgsTableEntry {
+    if entries.len() == 1 {
+        return sanitize_fgs_entry(&entries[0], is_monochrome);
+    }
+
+    let mut lag_votes = [0.0f64; 4];
     for e in entries {
+        if !e.apply_grain {
+            continue;
+        }
         let dur = e.end_frame.saturating_sub(e.start_frame).max(1) as f64;
         let avg_v: f64 = e.points_sy.iter().map(|&(_, v)| v as f64).sum::<f64>()
             / (e.points_sy.len().max(1) as f64);
-        // Down-weight pure black fade/logo scenes when richer scenes exist
         let w = if avg_v <= 1.1 { dur * 0.1 } else { dur };
-        total_weight += w;
-        let l = (e.lag as usize).min(3);
-        lag_votes[l] += w;
+        lag_votes[(e.lag as usize).min(3)] += w;
     }
 
     let dominant_lag = lag_votes
@@ -56,7 +108,7 @@ fn aggregate_global_entry(entries: &[FgsTableEntry]) -> FgsTableEntry {
 
     let ref_entry = entries
         .iter()
-        .find(|e| e.lag == dominant_lag)
+        .find(|e| e.lag == dominant_lag && e.apply_grain)
         .unwrap_or(&entries[0]);
 
     let num_pts = ref_entry.points_sy.len();
@@ -66,7 +118,7 @@ fn aggregate_global_entry(entries: &[FgsTableEntry]) -> FgsTableEntry {
         let mut acc_v = 0.0f64;
         let mut w_acc = 0.0f64;
         for e in entries {
-            if e.points_sy.len() == num_pts {
+            if e.apply_grain && e.points_sy.len() == num_pts {
                 let dur = e.end_frame.saturating_sub(e.start_frame).max(1) as f64;
                 let avg_v: f64 = e.points_sy.iter().map(|&(_, v)| v as f64).sum::<f64>()
                     / (e.points_sy.len().max(1) as f64);
@@ -88,7 +140,7 @@ fn aggregate_global_entry(entries: &[FgsTableEntry]) -> FgsTableEntry {
     let mut ar_w = 0.0f64;
 
     for e in entries {
-        if e.lag == dominant_lag && e.ar_coeffs_y.len() == ar_len {
+        if e.apply_grain && e.lag == dominant_lag && e.ar_coeffs_y.len() == ar_len {
             let dur = e.end_frame.saturating_sub(e.start_frame).max(1) as f64;
             for (k, &c) in e.ar_coeffs_y.iter().enumerate() {
                 agg_ar[k] += dur * (c as f64);
@@ -98,21 +150,22 @@ fn aggregate_global_entry(entries: &[FgsTableEntry]) -> FgsTableEntry {
     }
 
     let final_ar: Vec<i32> = if ar_w > 0.0 {
-        agg_ar.into_iter().map(|v| (v / ar_w).round().clamp(-128.0, 127.0) as i32).collect()
+        agg_ar
+            .into_iter()
+            .map(|v| (v / ar_w).round().clamp(-128.0, 127.0) as i32)
+            .collect()
     } else {
         default_70mm_ar_coeffs(dominant_lag)
     };
 
-    let _ = total_weight;
-    FgsTableEntry {
-        start_frame: 0,
-        end_frame: usize::MAX,
-        lag: dominant_lag,
-        ar_coeffs_y: final_ar,
-        points_sy: agg_pts,
-        scale: 1.0,
-        seed: entries[0].seed,
-    }
+    let mut out = ref_entry.clone();
+    out.start_frame = 0;
+    out.end_frame = usize::MAX;
+    out.lag = dominant_lag;
+    out.ar_coeffs_y = final_ar;
+    out.points_sy = agg_pts;
+    out.scale = 1.0;
+    sanitize_fgs_entry(&out, is_monochrome)
 }
 
 pub fn write_filmgrn1_table(
@@ -121,67 +174,70 @@ pub fn write_filmgrn1_table(
     time_unit: TimeUnitMode,
     fps_num: u64,
     fps_den: u64,
+    is_monochrome: bool,
 ) -> std::io::Result<()> {
     let mut out = File::create(path)?;
     writeln!(out, "filmgrn1")?;
 
-    if time_unit == TimeUnitMode::Global && !entries.is_empty() {
-        let agg = aggregate_global_entry(entries);
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    if time_unit == TimeUnitMode::Global {
+        let agg = aggregate_global_entry(entries, is_monochrome);
         write_single_entry(&mut out, 0, u64::MAX, &agg)?;
         return Ok(());
     }
 
     for e in entries {
+        let san = sanitize_fgs_entry(e, is_monochrome);
         let (start_ts, end_ts) = match time_unit {
             TimeUnitMode::Ns100 => (
-                frame_to_100ns(e.start_frame, fps_num, fps_den),
-                if e.end_frame == usize::MAX {
+                frame_to_100ns(san.start_frame, fps_num, fps_den),
+                if san.end_frame == usize::MAX {
                     u64::MAX
                 } else {
-                    frame_to_100ns(e.end_frame, fps_num, fps_den)
+                    frame_to_100ns(san.end_frame, fps_num, fps_den)
                 },
             ),
             TimeUnitMode::Frames | TimeUnitMode::Global => (
-                e.start_frame as u64,
-                if e.end_frame == usize::MAX {
+                san.start_frame as u64,
+                if san.end_frame == usize::MAX {
                     u64::MAX
                 } else {
-                    e.end_frame as u64
+                    san.end_frame as u64
                 },
             ),
         };
-        write_single_entry(&mut out, start_ts, end_ts, e)?;
+        write_single_entry(&mut out, start_ts, end_ts, &san)?;
     }
 
     Ok(())
 }
 
-/// Clusters consecutive entries with similar grain characteristics to prevent redundant mini-chunks
-/// in Av1an, writes t=0 chunk tables, and optionally emits a ready-to-use Av1an zones file.
 pub fn write_av1an_chunks_and_zones(
     chunk_dir: &Path,
     zones_path: Option<&Path>,
     encoder: Av1anEncoder,
     entries: &[FgsTableEntry],
     merge_threshold: f32,
-    fps_num: u64,
-    fps_den: u64,
+    is_monochrome: bool,
 ) -> std::io::Result<usize> {
     fs::create_dir_all(chunk_dir)?;
     let abs_dir = fs::canonicalize(chunk_dir).unwrap_or_else(|_| chunk_dir.to_path_buf());
 
-    // Merge consecutive scenes whose lag matches and mean scaled sY delta <= merge_threshold
     let mut merged: Vec<FgsTableEntry> = Vec::new();
     for e in entries {
         if let Some(last) = merged.last_mut() {
-            if last.lag == e.lag && last.points_sy.len() == e.points_sy.len() {
+            if last.apply_grain == e.apply_grain
+                && last.lag == e.lag
+                && last.points_sy.len() == e.points_sy.len()
+            {
                 let mean_delta: f32 = last
                     .points_sy
                     .iter()
                     .zip(e.points_sy.iter())
-                    .map(|((_, a), (_, b))| {
-                        ((*a as f32) * last.scale - (*b as f32) * e.scale).abs()
-                    })
+                    .map(|((_, a), (_, b))| ((*a as f32) * last.scale - (*b as f32) * e.scale).abs())
                     .sum::<f32>()
                     / (last.points_sy.len().max(1) as f32);
 
@@ -207,21 +263,19 @@ pub fn write_av1an_chunks_and_zones(
     };
 
     for (idx, e) in merged.iter().enumerate() {
+        let san = sanitize_fgs_entry(e, is_monochrome);
         let chunk_file = abs_dir.join(format!("zone_{:05}.tbl", idx));
         let mut out = File::create(&chunk_file)?;
         writeln!(out, "filmgrn1")?;
-        let duration_frames = e.end_frame.saturating_sub(e.start_frame).max(1);
-        let _end_100ns = frame_to_100ns(duration_frames, fps_num, fps_den);
-        // Write u64::MAX end timestamp per t=0 zone table so chunks never drop grain early
-        write_single_entry(&mut out, 0, u64::MAX, e)?;
+        write_single_entry(&mut out, 0, u64::MAX, &san)?;
 
         if let Some(ref mut zf) = zones_file {
             if encoder == Av1anEncoder::Aom {
                 writeln!(
                     zf,
                     "{} {} {} {}{}",
-                    e.start_frame,
-                    e.end_frame,
+                    san.start_frame,
+                    san.end_frame,
                     enc_name,
                     flag_fmt,
                     chunk_file.display()
@@ -230,8 +284,8 @@ pub fn write_av1an_chunks_and_zones(
                 writeln!(
                     zf,
                     "{} {} {} {} {}",
-                    e.start_frame,
-                    e.end_frame,
+                    san.start_frame,
+                    san.end_frame,
                     enc_name,
                     flag_fmt,
                     chunk_file.display()
@@ -249,45 +303,58 @@ fn write_single_entry(
     end_ts: u64,
     e: &FgsTableEntry,
 ) -> std::io::Result<()> {
-    let lag = e.lag.min(3);
-    let expected_luma_coeffs = 2 * (lag as usize) * ((lag as usize) + 1);
-    let ar_coeffs = if e.ar_coeffs_y.len() == expected_luma_coeffs {
-        e.ar_coeffs_y.clone()
+    let apply_int = if e.apply_grain { 1 } else { 0 };
+    // Always write update_parameters = 1 in text filmgrn1 for universal libaom + SVT-AV1 safety
+    writeln!(out, "E {start_ts} {end_ts} {apply_int} {} 1", e.seed)?;
+
+    if !e.apply_grain {
+        writeln!(out, "\tp 0 6 0 8 1 1 0 0 0 0 0 0")?;
+        writeln!(out, "\tsY 0")?;
+        writeln!(out, "\tsCb 0")?;
+        writeln!(out, "\tsCr 0")?;
+        writeln!(out, "\tcY")?;
+        writeln!(out, "\tcCb 0")?;
+        writeln!(out, "\tcCr 0")?;
+        return Ok(());
+    }
+
+    let cfl = if e.chroma_scaling_from_luma { 1 } else { 0 };
+    let (cb_m, cb_lm, cb_off, cr_m, cr_lm, cr_off) = if cfl == 0 && (!e.points_cb.is_empty() || !e.points_cr.is_empty()) {
+        (128, 192, 256, 128, 192, 256)
     } else {
-        default_70mm_ar_coeffs(lag)
+        (0, 0, 0, 0, 0, 0)
     };
 
-    let num_pos_chroma = expected_luma_coeffs + 1;
-    let c_cb_cr = vec!["0"; num_pos_chroma].join(" ");
-    let c_y_str = ar_coeffs
-        .iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
+    writeln!(
+        out,
+        "\tp {} 6 0 8 {} 1 {cb_m} {cb_lm} {cb_off} {cr_m} {cr_lm} {cr_off}",
+        e.lag, cfl
+    )?;
 
-    let scaled_points: Vec<String> = e
-        .points_sy
-        .iter()
-        .map(|&(l, v)| {
-            let scaled_v = ((v as f32) * e.scale).round().clamp(1.0, 255.0) as u8;
-            format!("{l} {scaled_v}")
-        })
-        .collect();
+    let fmt_pts = |pts: &[(u8, u8)]| -> String {
+        if pts.is_empty() {
+            "0".to_string()
+        } else {
+            let s: Vec<String> = pts.iter().map(|&(l, v)| format!("{l} {v}")).collect();
+            format!("{}  {}", pts.len(), s.join(" "))
+        }
+    };
 
-    let sy_str = format!("{}  {}", scaled_points.len(), scaled_points.join(" "));
+    writeln!(out, "\tsY {}", fmt_pts(&e.points_sy))?;
+    writeln!(out, "\tsCb {}", fmt_pts(&e.points_cb))?;
+    writeln!(out, "\tsCr {}", fmt_pts(&e.points_cr))?;
 
-    writeln!(out, "E {start_ts} {end_ts} 1 {} 1", e.seed)?;
-    writeln!(out, "\tp {lag} 6 0 8 1 1 0 0 0 0 0 0")?;
-    writeln!(out, "\tsY {sy_str}")?;
-    writeln!(out, "\tsCb 0")?;
-    writeln!(out, "\tsCr 0")?;
-    if c_y_str.is_empty() {
+    if e.ar_coeffs_y.is_empty() {
         writeln!(out, "\tcY")?;
     } else {
-        writeln!(out, "\tcY {c_y_str}")?;
+        let s: Vec<String> = e.ar_coeffs_y.iter().map(|v| v.to_string()).collect();
+        writeln!(out, "\tcY {}", s.join(" "))?;
     }
-    writeln!(out, "\tcCb {c_cb_cr}")?;
-    writeln!(out, "\tcCr {c_cb_cr}")?;
+
+    let cb_str: Vec<String> = e.ar_coeffs_cb.iter().map(|v| v.to_string()).collect();
+    let cr_str: Vec<String> = e.ar_coeffs_cr.iter().map(|v| v.to_string()).collect();
+    writeln!(out, "\tcCb {}", cb_str.join(" "))?;
+    writeln!(out, "\tcCr {}", cr_str.join(" "))?;
 
     Ok(())
 }
@@ -296,42 +363,32 @@ pub fn write_fgs_events_jsonl(
     path: &Path,
     entries: &[FgsTableEntry],
     bit_depth: usize,
+    is_monochrome: bool,
 ) -> std::io::Result<()> {
     let mut out = File::create(path)?;
     for e in entries {
-        let lag = e.lag.min(3);
-        let expected_luma_coeffs = 2 * (lag as usize) * ((lag as usize) + 1);
-        let ar_coeffs = if e.ar_coeffs_y.len() == expected_luma_coeffs {
-            e.ar_coeffs_y.clone()
-        } else {
-            default_70mm_ar_coeffs(lag)
-        };
-
-        let scaled_pts: Vec<(u8, u8)> = e
-            .points_sy
-            .iter()
-            .map(|&(l, v)| {
-                let sv = ((v as f32) * e.scale).round().clamp(1.0, 255.0) as u8;
-                (l, sv)
-            })
-            .collect();
-
-        let pts_json: Vec<String> = scaled_pts
-            .iter()
-            .map(|(l, v)| format!("[{l},{v}]"))
-            .collect();
-        let coeffs_json: Vec<String> = ar_coeffs.iter().map(|c| c.to_string()).collect();
+        let san = sanitize_fgs_entry(e, is_monochrome);
+        let pts_y: Vec<String> = san.points_sy.iter().map(|(l, v)| format!("[{l},{v}]")).collect();
+        let pts_cb: Vec<String> = san.points_cb.iter().map(|(l, v)| format!("[{l},{v}]")).collect();
+        let pts_cr: Vec<String> = san.points_cr.iter().map(|(l, v)| format!("[{l},{v}]")).collect();
+        let coeffs_y: Vec<String> = san.ar_coeffs_y.iter().map(|c| c.to_string()).collect();
 
         writeln!(
             out,
-            "{{\"event\":\"FILM_GRAIN_EVENT\",\"start_frame\":{},\"end_frame\":{},\"apply_grain\":1,\"update_grain\":1,\"bit_depth\":{},\"ar_coeff_lag\":{},\"ar_coeff_shift\":6,\"grain_scale_shift\":0,\"scaling_shift\":8,\"overlap_flag\":1,\"chroma_scaling_from_luma\":1,\"random_seed\":{},\"scaling_points_y\":[{}],\"ar_coeffs_y\":[{}]}}",
-            e.start_frame,
-            e.end_frame,
+            "{{\"event\":\"FILM_GRAIN_EVENT\",\"start_frame\":{},\"end_frame\":{},\"apply_grain\":{},\"update_grain\":{},\"bit_depth\":{},\"ar_coeff_lag\":{},\"ar_coeff_shift\":6,\"grain_scale_shift\":0,\"scaling_shift\":8,\"overlap_flag\":1,\"chroma_scaling_from_luma\":{},\"clip_to_restricted_range\":{},\"random_seed\":{},\"scaling_points_y\":[{}],\"scaling_points_cb\":[{}],\"scaling_points_cr\":[{}],\"ar_coeffs_y\":[{}]}}",
+            san.start_frame,
+            san.end_frame,
+            if san.apply_grain { 1 } else { 0 },
+            if san.update_grain { 1 } else { 0 },
             bit_depth,
-            lag,
-            e.seed,
-            pts_json.join(","),
-            coeffs_json.join(",")
+            san.lag,
+            if san.chroma_scaling_from_luma { 1 } else { 0 },
+            if san.clip_to_restricted_range { 1 } else { 0 },
+            san.seed,
+            pts_y.join(","),
+            pts_cb.join(","),
+            pts_cr.join(","),
+            coeffs_y.join(",")
         )?;
     }
     Ok(())
@@ -341,12 +398,13 @@ pub fn write_svt_c_bridge(
     dir: &Path,
     entries: &[FgsTableEntry],
     bit_depth: usize,
+    is_monochrome: bool,
 ) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let header_path = dir.join("ct_svt_fgs_bridge.h");
     let mut h = File::create(&header_path)?;
 
-    writeln!(h, "/* Auto-generated by CT-AV1-FGS-ENGINE v2.3.0 (Apache-2.0) */")?;
+    writeln!(h, "/* Auto-generated by CT-AV1-FGS-ENGINE v3.0.0 (Apache-2.0) */")?;
     writeln!(h, "/* Provides static AomFilmGrain models for SVT-AV1 4.3.0+ FILM_GRAIN_EVENT API */")?;
     writeln!(h, "#ifndef CT_SVT_FGS_BRIDGE_H")?;
     writeln!(h, "#define CT_SVT_FGS_BRIDGE_H")?;
@@ -366,49 +424,42 @@ pub fn write_svt_c_bridge(
     writeln!(h, "static CtFgsSceneEvent CT_FGS_EVENTS[] = {{")?;
 
     for e in entries {
-        let lag = e.lag.min(3);
-        let expected_luma_coeffs = 2 * (lag as usize) * ((lag as usize) + 1);
-        let ar_coeffs = if e.ar_coeffs_y.len() == expected_luma_coeffs {
-            e.ar_coeffs_y.clone()
-        } else {
-            default_70mm_ar_coeffs(lag)
-        };
-
+        let san = sanitize_fgs_entry(e, is_monochrome);
         let mut pts_arr = vec!["{0, 0}".to_string(); 14];
-        for (i, &(l, v)) in e.points_sy.iter().take(14).enumerate() {
-            let sv = ((v as f32) * e.scale).round().clamp(1.0, 255.0) as u8;
-            pts_arr[i] = format!("{{{l}, {sv}}}");
+        for (i, &(l, v)) in san.points_sy.iter().take(14).enumerate() {
+            pts_arr[i] = format!("{{{l}, {v}}}");
         }
 
         let mut coeffs_arr = vec!["0".to_string(); 24];
-        for (i, &c) in ar_coeffs.iter().take(24).enumerate() {
+        for (i, &c) in san.ar_coeffs_y.iter().take(24).enumerate() {
             coeffs_arr[i] = c.to_string();
         }
 
-        let end_u64 = if e.end_frame == usize::MAX {
+        let end_u64 = if san.end_frame == usize::MAX {
             u64::MAX
         } else {
-            e.end_frame as u64
+            san.end_frame as u64
         };
 
         writeln!(h, "    {{")?;
-        writeln!(h, "        .start_frame = {}ULL,", e.start_frame)?;
+        writeln!(h, "        .start_frame = {}ULL,", san.start_frame)?;
         writeln!(h, "        .end_frame = {}ULL,", end_u64)?;
         writeln!(h, "        .grain = {{")?;
-        writeln!(h, "            .apply_grain = 1,")?;
-        writeln!(h, "            .update_grain = 1,")?;
-        writeln!(h, "            .random_seed = {},", e.seed)?;
-        writeln!(h, "            .num_y_points = {},", e.points_sy.len().min(14))?;
+        writeln!(h, "            .apply_grain = {},", if san.apply_grain { 1 } else { 0 })?;
+        writeln!(h, "            .update_grain = {},", if san.update_grain { 1 } else { 0 })?;
+        writeln!(h, "            .random_seed = {},", san.seed)?;
+        writeln!(h, "            .num_y_points = {},", san.points_sy.len().min(14))?;
         writeln!(h, "            .scaling_points_y = {{{}}},", pts_arr.join(", "))?;
         writeln!(h, "            .num_cb_points = 0,")?;
         writeln!(h, "            .num_cr_points = 0,")?;
         writeln!(h, "            .scaling_shift = 8,")?;
-        writeln!(h, "            .ar_coeff_lag = {},", lag)?;
+        writeln!(h, "            .ar_coeff_lag = {},", san.lag)?;
         writeln!(h, "            .ar_coeffs_y = {{{}}},", coeffs_arr.join(", "))?;
         writeln!(h, "            .ar_coeff_shift = 6,")?;
         writeln!(h, "            .grain_scale_shift = 0,")?;
-        writeln!(h, "            .chroma_scaling_from_luma = 1,")?;
+        writeln!(h, "            .chroma_scaling_from_luma = {},", if san.chroma_scaling_from_luma { 1 } else { 0 })?;
         writeln!(h, "            .overlap_flag = 1,")?;
+        writeln!(h, "            .clip_to_restricted_range = {},", if san.clip_to_restricted_range { 1 } else { 0 })?;
         writeln!(h, "            .bit_depth = {}", bit_depth)?;
         writeln!(h, "        }}")?;
         writeln!(h, "    }},")?;
@@ -441,6 +492,25 @@ pub fn write_svt_c_bridge(
     Ok(())
 }
 
+pub fn write_frame_priors_jsonl(path: &Path, priors: &[FramePriors]) -> std::io::Result<()> {
+    let mut out = File::create(path)?;
+    for p in priors {
+        let n = p.clean_struct_var_8x8.len().max(1) as f32;
+        let mean_var: f32 = p.clean_struct_var_8x8.iter().sum::<f32>() / n;
+        let mean_blk: f32 = p.source_blockiness_8x8.iter().sum::<f32>() / n;
+        let mean_band: f32 = p.source_banding_risk_8x8.iter().sum::<f32>() / n;
+        let mean_alpha: f32 = p.denoise_alpha_8x8.iter().sum::<f32>() / n;
+        let mean_ret: f32 = p.grain_retain_8x8.iter().sum::<f32>() / n;
+
+        writeln!(
+            out,
+            "{{\"frame_idx\":{},\"mean_clean_struct_var\":{:.3},\"mean_blockiness\":{:.3},\"mean_banding_risk\":{:.3},\"mean_denoise_alpha\":{:.3},\"mean_grain_retain\":{:.3},\"is_duplicate\":{},\"fade_dc_offset\":{:.3}}}",
+            p.frame_idx, mean_var, mean_blk, mean_band, mean_alpha, mean_ret, p.is_duplicate_frame, p.fade_dc_offset
+        )?;
+    }
+    Ok(())
+}
+
 pub fn write_vs_telemetry_json(
     path: &Path,
     grain_retain: f32,
@@ -456,7 +526,7 @@ pub fn write_vs_telemetry_json(
 
     writeln!(f, "{{")?;
     writeln!(f, "  \"engine\": \"CT-AV1-FGS-ENGINE\",")?;
-    writeln!(f, "  \"version\": \"2.3.0\",")?;
+    writeln!(f, "  \"version\": \"3.0.0\",")?;
     writeln!(f, "  \"grain_retain_pct\": {:.2},", grain_retain)?;
     writeln!(f, "  \"fgs_balance\": \"{}\",", balance_str)?;
     writeln!(f, "  \"scenes\": [")?;

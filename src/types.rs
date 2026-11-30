@@ -1,72 +1,138 @@
+#[cfg(feature = "cli")]
 use clap::ValueEnum;
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ContentType {
-    #[value(name = "2d")]
+    #[cfg_attr(feature = "cli", value(name = "2d"))]
     TwoD,
-    #[value(name = "3d")]
+    #[cfg_attr(feature = "cli", value(name = "3d"))]
     ThreeD,
-    #[value(name = "live_action", alias = "live-action")]
+    #[cfg_attr(feature = "cli", value(name = "live_action", alias = "live-action"))]
     LiveAction,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
-pub enum MutagenState {
-    #[value(name = "on")]
-    On,
-    #[value(name = "off")]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TuneProfile {
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
+    Auto,
+    #[cfg_attr(feature = "cli", value(name = "film"))]
+    Film,
+    #[cfg_attr(feature = "cli", value(name = "clean"))]
+    Clean,
+    #[cfg_attr(feature = "cli", value(name = "anime"))]
+    Anime,
+    #[cfg_attr(feature = "cli", value(name = "screen"))]
+    Screen,
+    #[cfg_attr(feature = "cli", value(name = "hdr"))]
+    Hdr,
+}
+
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GrainPolicy {
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
+    Auto,
+    #[cfg_attr(feature = "cli", value(name = "hybrid"))]
+    Hybrid,
+    #[cfg_attr(feature = "cli", value(name = "preserve"))]
+    Preserve,
+    #[cfg_attr(feature = "cli", value(name = "synthesize"))]
+    Synthesize,
+    #[cfg_attr(feature = "cli", value(name = "off"))]
     Off,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
-pub enum TransferCurve {
-    #[value(name = "auto")]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SourceRepairMode {
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
     Auto,
-    #[value(name = "sdr")]
+    #[cfg_attr(feature = "cli", value(name = "off"))]
+    Off,
+    #[cfg_attr(feature = "cli", value(name = "deblock"))]
+    Deblock,
+    #[cfg_attr(feature = "cli", value(name = "deband"))]
+    Deband,
+    #[cfg_attr(feature = "cli", value(name = "full"))]
+    Full,
+}
+
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GrainChromaMode {
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
+    Auto,
+    #[cfg_attr(feature = "cli", value(name = "on"))]
+    On,
+    #[cfg_attr(feature = "cli", value(name = "off"))]
+    Off,
+}
+
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MutagenState {
+    #[cfg_attr(feature = "cli", value(name = "on"))]
+    On,
+    #[cfg_attr(feature = "cli", value(name = "off"))]
+    Off,
+}
+
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransferCurve {
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
+    Auto,
+    #[cfg_attr(feature = "cli", value(name = "sdr"))]
     Sdr,
-    #[value(name = "pq")]
+    #[cfg_attr(feature = "cli", value(name = "pq"))]
     Pq,
-    #[value(name = "hlg")]
+    #[cfg_attr(feature = "cli", value(name = "hlg"))]
     Hlg,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColorRange {
-    #[value(name = "auto")]
+    #[cfg_attr(feature = "cli", value(name = "auto"))]
     Auto,
-    #[value(name = "limited")]
+    #[cfg_attr(feature = "cli", value(name = "limited"))]
     Limited,
-    #[value(name = "full")]
+    #[cfg_attr(feature = "cli", value(name = "full"))]
     Full,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FgsBalanceMode {
-    #[value(name = "complement")]
+    #[cfg_attr(feature = "cli", value(name = "complement"))]
     Complement,
-    #[value(name = "linear")]
+    #[cfg_attr(feature = "cli", value(name = "linear"))]
     Linear,
-    #[value(name = "full")]
+    #[cfg_attr(feature = "cli", value(name = "full"))]
     Full,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TimeUnitMode {
-    #[value(name = "100ns")]
+    #[cfg_attr(feature = "cli", value(name = "100ns"))]
     Ns100,
-    #[value(name = "frames")]
+    #[cfg_attr(feature = "cli", value(name = "frames"))]
     Frames,
-    #[value(name = "global")]
+    #[cfg_attr(feature = "cli", value(name = "global"))]
     Global,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Av1anEncoder {
-    #[value(name = "svt-av1")]
+    #[cfg_attr(feature = "cli", value(name = "svt-av1"))]
     SvtAv1,
-    #[value(name = "aom")]
+    #[cfg_attr(feature = "cli", value(name = "aom"))]
     Aom,
-    #[value(name = "rav1e")]
+    #[cfg_attr(feature = "cli", value(name = "rav1e"))]
     Rav1e,
 }
 
@@ -122,7 +188,11 @@ pub struct GrainProfile {
     pub lag: u8,
     pub ar_coeffs_y: Vec<i32>,
     pub profile_sy: Vec<(u8, u8)>,
+    pub profile_cb: Vec<(u8, u8)>,
+    pub profile_cr: Vec<(u8, u8)>,
+    pub chroma_scaling_from_luma: bool,
     pub avg_sigma: f32,
+    pub chroma_sigma: f32,
     pub unwanted_noise_sigma: f32,
     pub blockiness: f32,
     pub mean_luma: f32,
@@ -134,11 +204,32 @@ pub struct GrainProfile {
 pub struct FgsTableEntry {
     pub start_frame: usize,
     pub end_frame: usize,
+    pub apply_grain: bool,
+    pub update_grain: bool,
     pub lag: u8,
     pub ar_coeffs_y: Vec<i32>,
+    pub ar_coeffs_cb: Vec<i32>,
+    pub ar_coeffs_cr: Vec<i32>,
     pub points_sy: Vec<(u8, u8)>,
+    pub points_cb: Vec<(u8, u8)>,
+    pub points_cr: Vec<(u8, u8)>,
+    pub chroma_scaling_from_luma: bool,
+    pub clip_to_restricted_range: bool,
     pub scale: f32,
     pub seed: u16,
+}
+
+/// Prometheus Invariant I: Read-only pre-denoising priors passed downstream to RDO/filters.
+#[derive(Clone, Debug)]
+pub struct FramePriors {
+    pub frame_idx: u64,
+    pub clean_struct_var_8x8: Vec<f32>,
+    pub source_blockiness_8x8: Vec<f32>,
+    pub source_banding_risk_8x8: Vec<f32>,
+    pub denoise_alpha_8x8: Vec<f32>,
+    pub grain_retain_8x8: Vec<f32>,
+    pub is_duplicate_frame: bool,
+    pub fade_dc_offset: f32,
 }
 
 #[derive(Clone, Debug)]

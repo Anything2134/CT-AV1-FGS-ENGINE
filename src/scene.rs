@@ -4,7 +4,13 @@ use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::path::Path;
 
-/// Evaluates directional spatial intra complexity via 4x4 Hadamard SATD.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTransitionInfo {
+    pub is_scenecut: bool,
+    pub is_duplicate: bool,
+    pub fade_dc_offset: f32,
+}
+
 pub fn estimate_intra_cost(plane: &[f32], width: usize, height: usize) -> f64 {
     let bx_count = width / 8;
     let by_count = height / 8;
@@ -61,7 +67,6 @@ pub fn estimate_intra_cost(plane: &[f32], width: usize, height: usize) -> f64 {
     total_cost / count
 }
 
-/// Computes normalized 32-bin luma histogram distance (Bhattacharyya-like metric).
 fn compute_hist_distance(curr: &[f32], prev: &[f32]) -> f64 {
     let mut h_curr = [0.0f64; 32];
     let mut h_prev = [0.0f64; 32];
@@ -85,7 +90,6 @@ fn compute_hist_distance(curr: &[f32], prev: &[f32]) -> f64 {
     (1.0 - b_coeff).clamp(0.0, 1.0)
 }
 
-/// Evaluates structural importance block difference between consecutive frames.
 pub fn estimate_importance_block_diff(curr: &[f32], prev: &[f32], width: usize, height: usize) -> f64 {
     let bx_count = width / 8;
     let by_count = height / 8;
@@ -131,8 +135,26 @@ pub fn estimate_importance_block_diff(curr: &[f32], prev: &[f32], width: usize, 
     total_diff / ((bx_count * by_count).max(1) as f64)
 }
 
-/// Native scene cut detector combining av-scenechange Intra/Inter SATD, Importance Diff,
-/// Luma Histogram shift, and rolling window outlier detection.
+/// Evaluates global DC drift (fade-in/fade-out) and exact duplicate frames (anime 2s/3s).
+pub fn analyze_frame_transition_stats(curr: &[f32], prev: &[f32]) -> (bool, f32) {
+    let n = curr.len().min(prev.len()).max(1) as f32;
+    let mut sum_c = 0.0f32;
+    let mut sum_p = 0.0f32;
+    let mut raw_mad = 0.0f32;
+
+    for (&c, &p) in curr.iter().zip(prev.iter()) {
+        sum_c += c;
+        sum_p += p;
+        raw_mad += (c - p).abs();
+    }
+
+    let dc_offset = (sum_c - sum_p) / n;
+    let mean_mad = raw_mad / n;
+    let is_duplicate = mean_mad < 0.35 && dc_offset.abs() < 0.25;
+
+    (is_duplicate, dc_offset)
+}
+
 pub struct SceneDetector {
     pub min_scenecut: usize,
     pub max_scenecut: usize,
@@ -152,43 +174,79 @@ impl SceneDetector {
         }
     }
 
-    pub fn check_scenecut(&mut self, luma: &[f32], width: usize, height: usize, frame_idx: usize) -> bool {
+    /// Evaluates scene cuts, duplicate frames (anime 2s/3s), and global fade DC offset.
+    pub fn evaluate_frame(
+        &mut self,
+        luma: &[f32],
+        width: usize,
+        height: usize,
+        frame_idx: usize,
+    ) -> FrameTransitionInfo {
         let (curr_ds, dw, dh) = downsample_2x(luma, width, height);
 
         let Some(ref prev_ds) = self.prev_ds else {
             self.prev_ds = Some(curr_ds);
-            return false;
+            return FrameTransitionInfo::default();
         };
+
+        let (is_duplicate, fade_dc_offset) = analyze_frame_transition_stats(&curr_ds, prev_ds);
+        if is_duplicate {
+            self.prev_ds = Some(curr_ds);
+            return FrameTransitionInfo {
+                is_scenecut: false,
+                is_duplicate: true,
+                fade_dc_offset: 0.0,
+            };
+        }
 
         let dist = frame_idx.saturating_sub(self.last_cut_frame);
         if dist >= self.max_scenecut {
             self.last_cut_frame = frame_idx;
             self.prev_ds = Some(curr_ds);
             self.inter_history.clear();
-            return true;
+            return FrameTransitionInfo {
+                is_scenecut: true,
+                is_duplicate: false,
+                fade_dc_offset,
+            };
         }
 
         if dist < self.min_scenecut {
             self.prev_ds = Some(curr_ds);
-            return false;
+            return FrameTransitionInfo {
+                is_scenecut: false,
+                is_duplicate: false,
+                fade_dc_offset,
+            };
         }
 
+        // Remove global fade DC offset before checking structural cut to prevent false cuts during fades
+        let curr_dc_comp: Vec<f32> = if fade_dc_offset.abs() > 1.2 {
+            curr_ds
+                .iter()
+                .map(|&p| (p - fade_dc_offset).clamp(0.0, 255.0))
+                .collect()
+        } else {
+            curr_ds.clone()
+        };
+
         let (intra_cost, (inter_cost, (imp_diff, hist_dist))) = rayon::join(
-            || estimate_intra_cost(&curr_ds, dw, dh),
+            || estimate_intra_cost(&curr_dc_comp, dw, dh),
             || {
                 rayon::join(
                     || {
-                        let mf = estimate_motion_field(&curr_ds, prev_ds, dw, dh, 16);
+                        let mf = estimate_motion_field(&curr_dc_comp, prev_ds, dw, dh, 16);
                         if mf.vectors.is_empty() {
                             0.0
                         } else {
-                            mf.vectors.iter().map(|v| v.satd as f64).sum::<f64>() / (mf.vectors.len() as f64)
+                            mf.vectors.iter().map(|v| v.satd as f64).sum::<f64>()
+                                / (mf.vectors.len() as f64)
                         }
                     },
                     || {
                         rayon::join(
-                            || estimate_importance_block_diff(&curr_ds, prev_ds, dw, dh),
-                            || compute_hist_distance(&curr_ds, prev_ds),
+                            || estimate_importance_block_diff(&curr_dc_comp, prev_ds, dw, dh),
+                            || compute_hist_distance(&curr_dc_comp, prev_ds),
                         )
                     },
                 )
@@ -204,7 +262,6 @@ impl SceneDetector {
         const BIAS: f64 = 0.70;
         let threshold = (intra_cost / 16.0) * (1.0 - BIAS);
 
-        // Require both structural SATD shift and global histogram/importance corroboration
         let strong_satd_cut = inter_cost > threshold.max(7.5) && imp_diff > 9.5 && hist_dist > 0.045;
         let relative_spike_cut =
             inter_cost > avg_hist_inter * 2.8 && imp_diff > 12.0 && hist_dist > 0.07;
@@ -220,15 +277,19 @@ impl SceneDetector {
         if is_cut {
             self.last_cut_frame = frame_idx;
             self.inter_history.clear();
-            true
-        } else {
-            false
+        }
+
+        FrameTransitionInfo {
+            is_scenecut: is_cut,
+            is_duplicate: false,
+            fade_dc_offset,
         }
     }
 }
 
 pub fn parse_av1an_scenes(path: &Path) -> Result<Vec<SceneSegment>, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| format!("Failed to open scenes file: {e}"))?;
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to open scenes file: {e}"))?;
     let mut raw_segments = Vec::new();
 
     if content.contains("\"scenes\"") || content.trim_start().starts_with('{') {
@@ -266,7 +327,10 @@ pub fn parse_av1an_scenes(path: &Path) -> Result<Vec<SceneSegment>, String> {
             };
 
             if parts.len() >= 2 {
-                if let (Ok(s), Ok(e)) = (parts[0].trim().parse::<usize>(), parts[1].trim().parse::<usize>()) {
+                if let (Ok(s), Ok(e)) = (
+                    parts[0].trim().parse::<usize>(),
+                    parts[1].trim().parse::<usize>(),
+                ) {
                     raw_segments.push(SceneSegment {
                         start_frame: s,
                         end_frame: e,
