@@ -23,7 +23,7 @@ use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "3.0.0")]
+#[command(version = "3.0.1")]
 #[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
@@ -100,6 +100,9 @@ struct Args {
 
     #[arg(long, help = "Native zero-dependency Rust auto-denoised/degrained Y4M output path (use '-' for stdout pipe)")]
     output_y4m: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2), help = "MCTF temporal radius (1: fast 3-frame default, 2: deep 5-frame archival)")]
+    mctf_radius: u8,
 
     #[arg(long, default_value_t = 1.0, help = "MCTF + Directional Bilateral denoiser strength (1.0 = full auto, 0.5 = gentle, 0.0 = off)")]
     denoise_strength: f32,
@@ -388,7 +391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let target_iso: Option<u32> = args.iso.or_else(|| args.photon_noise.map(|n| (n as u32) * 100));
 
-    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.0 (Pre-Prometheus Public Release | Apache-2.0)...");
+    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.1 (Pre-Prometheus Public Release | Apache-2.0)...");
     let mut stream = Y4mStream::from_input(input_path)?;
     let is_monochrome = stream.subsampling == ChromaSubsampling::Gray;
 
@@ -609,6 +612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.source_repair,
                 is_dup,
                 fade_dc,
+                args.mctf_radius,
             );
             y4m_writer.write_frame(&cleaned_frame)?;
             if args.export_priors.is_some() {

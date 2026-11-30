@@ -438,7 +438,7 @@ impl MutagenEngine {
 
         let ar_coeffs_y = if lag == 0 {
             vec![]
-        } else if ar_valid_blocks.len() >= 6 && authentic_grain_sigma >= 1.15 {
+        } else if ar_valid_blocks.len() >= 32 && authentic_grain_sigma >= 1.15 {
             solve_ar_yule_walker(&ar_valid_blocks, lag)
         } else {
             default_70mm_ar_coeffs(lag)
@@ -523,15 +523,31 @@ fn estimate_chroma_plane_mad(plane: &[f32], width: usize, height: usize) -> f32 
     (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0
 }
 
+/// Returns strictly symmetric, 90-degree isotropic 70mm celluloid AR filter coefficients
+/// aligned to AV1's exact causal neighborhood (5-5-2 for lag=2, 7-7-7-3 for lag=3).
 pub fn default_70mm_ar_coeffs(lag: u8) -> Vec<i32> {
     match lag {
-        3 => vec![2, 1, -1, -3, 1, 4, 6, 4, 1, -2, 2, 8, 14, 8, 2, -2, 1, 4, 6, 4, 1, -3, -1, 1],
-        2 => vec![3, 5, 3, -2, 6, 16, 6, -2, 3, 5, 3, -1],
-        1 => vec![8, 20, 8, 4],
+        3 => vec![
+             0,  0,  0,  1,  0,  0,  0,
+             0, -1,  1,  3,  1, -1,  0,
+             0,  1,  4, 10,  4,  1,  0,
+             1,  3, 10,
+        ],
+        2 => vec![
+            -1,  1,  3,  1, -1,
+             1,  4, 10,  4,  1,
+             3, 10,
+        ],
+        1 => vec![
+            4, 12, 4,
+            12,
+        ],
         _ => vec![],
     }
 }
 
+/// Classical 1927 Yule-Walker Toeplitz normal equation solver (Cholesky factorization)
+/// with 8-fold dihedral (D4) isotropy enforcement to eliminate directional diagonal banding.
 pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
     let l = lag as isize;
     let mut offsets: Vec<(isize, isize)> = Vec::new();
@@ -577,13 +593,18 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
         }
     }
 
-    let gamma = |dx: isize, dy: isize| -> f64 {
+    let raw_gamma = |dx: isize, dy: isize| -> f64 {
         let idx = ((dy + 2 * l) as usize) * span + ((dx + 2 * l) as usize);
         if cov_cnt[idx] > 0 {
             cov_sum[idx] / (cov_cnt[idx] as f64)
         } else {
             0.0
         }
+    };
+
+    // Enforce 8-fold dihedral symmetry so recursive causal filtering never develops diagonal stripes
+    let gamma = |dx: isize, dy: isize| -> f64 {
+        0.25 * (raw_gamma(dx, dy) + raw_gamma(-dx, dy) + raw_gamma(dy, dx) + raw_gamma(-dy, dx))
     };
 
     let var0 = gamma(0, 0).max(1e-6);
@@ -597,7 +618,7 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
             let (xj, yj) = offsets[j];
             mat_r[i * n + j] = gamma(xi - xj, yi - yj);
         }
-        mat_r[i * n + i] += 0.025 * var0;
+        mat_r[i * n + i] += 0.04 * var0;
     }
 
     let mut chol = vec![0.0f64; n * n];
@@ -636,8 +657,9 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
         a[i] = sum / chol[i * n + i];
     }
 
+    // Strict L1 stability cap (<= 0.65) prevents resonant feedback lines in 6-bit AV1 synthesis
     let l1_norm: f64 = a.iter().map(|v| v.abs()).sum();
-    let damp = if l1_norm > 0.85 { 0.85 / l1_norm } else { 1.0 };
+    let damp = if l1_norm > 0.65 { 0.65 / l1_norm } else { 1.0 };
 
     a.into_iter()
         .map(|v| (v * damp * 64.0).round().clamp(-128.0, 127.0) as i32)
