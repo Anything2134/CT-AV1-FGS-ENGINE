@@ -38,6 +38,8 @@ cd CT-AV1-FGS-ENGINE
 cargo build --release
 cargo install --path .
 
+```
+
 Recommended Production Workflows
 
 1. Zero-Dependency Rust Daala-Guided Denoiser + SVT-AV1 4.3.0+ (100ns)
@@ -73,7 +75,7 @@ ct-av1-fgs-engine \
     --zone-merge-threshold 1.0
 
 # Pass --zones without --fgs-table inside -v
-av1an -i "imput.mkv" -e svt-av1 -s scenes.csv --zones zones.txt -v " --crf 24 --preset 4 " -o "output.mkv"
+av1an -i "input.mkv" -e svt-av1 -s scenes.csv --zones zones.txt -v " --crf 24 --preset 4 " -o "output.mkv"
 
 3. Single Duration-Weighted Global Table for Av1an
 
@@ -83,7 +85,7 @@ av1an -i "movie.mkv" -e svt-av1 -v " --crf 24 --fgs-table global_70mm.tbl " -o o
 4. SVT-AV1 4.3.0+ FILM_GRAIN_EVENT C Bridge
 
 ct-av1-fgs-engine \
-    -i "movie.mkv" \
+    -i "input.mkv" \
     --tune film \
     --grain synthesize \
     --emit-fgs-events grain_events.jsonl \
