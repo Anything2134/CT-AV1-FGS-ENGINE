@@ -104,7 +104,7 @@ ct-av1-fgs-engine \
 Patent & License Transparency
 
 All signal processing components—including 4×4 Walsh-Hadamard SATD, Diamond
-Block Motion Estimation (mc-use-chroma), Daala 8-angle 8\times 8 CDEF direction
+Block Motion Estimation (mc-use-chroma), Daala 8-angle 8x8 CDEF direction
 finding, daala_dist perceptual variance weighting, 3×3 Scharr edge detection, 2D
 planar linear-trend detrending, Immerkaer Laplacian MAD, Wang/Muijs 8×8 DCT
 blockiness metrics, Non-Local Means consensus, MCTF Wiener shrinkage, adaptive
