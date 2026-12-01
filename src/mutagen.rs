@@ -93,7 +93,7 @@ impl MutagenEngine {
                             }
                         }
 
-                        if max_cdef_dir_var > cdef_dir_thresh * 3.0 {
+                        if max_cdef_dir_var > cdef_dir_thresh * 4.5 {
                             local.push((None, max_edge * 1.5));
                             continue;
                         }

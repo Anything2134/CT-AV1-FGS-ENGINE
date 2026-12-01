@@ -23,7 +23,7 @@ use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "3.0.1")]
+#[command(version = "3.0.2")]
 #[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
@@ -391,7 +391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let target_iso: Option<u32> = args.iso.or_else(|| args.photon_noise.map(|n| (n as u32) * 100));
 
-    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.1 (Pre-Prometheus Public Release | Apache-2.0)...");
+    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.2 (Pre-Prometheus Public Release | Apache-2.0)...");
     let mut stream = Y4mStream::from_input(input_path)?;
     let is_monochrome = stream.subsampling == ChromaSubsampling::Gray;
 

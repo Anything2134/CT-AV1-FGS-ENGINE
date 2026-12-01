@@ -1,4 +1,4 @@
-use crate::daala::{cdef_find_dir_8x8, daala_dist_8x8, CdefDirection8x8};
+use crate::daala::{cdef_find_dir_8x8, CdefDirection8x8};
 use crate::motion::{estimate_motion_field_yuv, sample_bilinear};
 use crate::types::{
     ChromaSubsampling, FramePriors, GrainProfile, MotionField, SourceRepairMode, TransferCurve,
@@ -40,8 +40,41 @@ pub fn spatial_impulse_clamp(plane: &[f32], width: usize, height: usize) -> Vec<
     out
 }
 
+/// Fast 3x3 Gaussian prefilter [1 2 1; 2 4 2; 1 2 1] / 16 so edge & CDEF detection
+/// never mistakes high-frequency noise or camera shake for structural line art.
+fn gaussian_prefilter_3x3(plane: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let mut out = plane.to_vec();
+    if width < 3 || height < 3 {
+        return out;
+    }
+
+    out.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
+        if y == 0 || y == height - 1 {
+            return;
+        }
+        let r0 = (y - 1) * width;
+        let r1 = y * width;
+        let r2 = (y + 1) * width;
+
+        for x in 1..width - 1 {
+            let sum = plane[r0 + x - 1]
+                + 2.0 * plane[r0 + x]
+                + plane[r0 + x + 1]
+                + 2.0 * plane[r1 + x - 1]
+                + 4.0 * plane[r1 + x]
+                + 2.0 * plane[r1 + x + 1]
+                + plane[r2 + x - 1]
+                + 2.0 * plane[r2 + x]
+                + plane[r2 + x + 1];
+            row_out[x] = sum * 0.0625;
+        }
+    });
+
+    out
+}
+
 fn compute_detail_protection_mask(
-    plane: &[f32],
+    pref_plane: &[f32],
     width: usize,
     height: usize,
     detail_protect: f32,
@@ -52,9 +85,9 @@ fn compute_detail_protection_mask(
         return mask;
     }
 
-    let auto_protect = detail_protect * (1.0 + (texture_complexity - 1.5).max(0.0) * 0.15);
-    let edge_floor = (5.0 / auto_protect.max(0.1)).clamp(1.5, 15.0);
-    let edge_span = (8.0 / auto_protect.max(0.1)).clamp(3.0, 20.0);
+    let auto_protect = detail_protect * (1.0 + (texture_complexity - 1.5).max(0.0) * 0.12);
+    let edge_floor = (5.5 / auto_protect.max(0.1)).clamp(2.0, 15.0);
+    let edge_span = (9.0 / auto_protect.max(0.1)).clamp(3.0, 20.0);
 
     mask.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
         if y == 0 || y == height - 1 {
@@ -65,14 +98,14 @@ fn compute_detail_protection_mask(
         let r2 = (y + 1) * width;
 
         for x in 1..width - 1 {
-            let p00 = plane[r0 + x - 1];
-            let p01 = plane[r0 + x];
-            let p02 = plane[r0 + x + 1];
-            let p10 = plane[r1 + x - 1];
-            let p12 = plane[r1 + x + 1];
-            let p20 = plane[r2 + x - 1];
-            let p21 = plane[r2 + x];
-            let p22 = plane[r2 + x + 1];
+            let p00 = pref_plane[r0 + x - 1];
+            let p01 = pref_plane[r0 + x];
+            let p02 = pref_plane[r0 + x + 1];
+            let p10 = pref_plane[r1 + x - 1];
+            let p12 = pref_plane[r1 + x + 1];
+            let p20 = pref_plane[r2 + x - 1];
+            let p21 = pref_plane[r2 + x];
+            let p22 = pref_plane[r2 + x + 1];
 
             let gx = -3.0 * p00 + 3.0 * p02 - 10.0 * p10 + 10.0 * p12 - 3.0 * p20 + 3.0 * p22;
             let gy = -3.0 * p00 - 10.0 * p01 - 3.0 * p02 + 3.0 * p20 + 10.0 * p21 + 3.0 * p22;
@@ -85,10 +118,10 @@ fn compute_detail_protection_mask(
     mask
 }
 
-/// Fast 3x3 directional bilateral + selective 8x8 deblocker with continuous coherence blending.
-/// Boosts spatial cleaning locally wherever MCTF temporal weight dropped (e.g. during camera shake)
-/// to eliminate noisy block blotches without introducing directional striping.
-fn directional_bilateral_deblock(
+/// Adaptive bilateral + selective 8x8 deblocker:
+/// - Fast 3x3 on temporally stable pixels (tw >= 0.55)
+/// - Seamlessly widens to 5x5 on shaken/occluded pixels (tw < 0.55) so camera shake never leaves noisy patches.
+fn adaptive_bilateral_deblock(
     plane: &[f32],
     temp_weights: &[f32],
     edge_mask: Option<&[f32]>,
@@ -103,11 +136,13 @@ fn directional_bilateral_deblock(
     source_repair: SourceRepairMode,
 ) -> Vec<f32> {
     let mut out = plane.to_vec();
-    if width < 3 || height < 3 || denoise_strength <= 0.001 {
+    if width < 5 || height < 5 || denoise_strength <= 0.001 {
         return out;
     }
 
-    let base_sigma = ((profile.unwanted_noise_sigma * 1.45 + 0.55) * denoise_strength).clamp(0.6, 5.5);
+    let eff_sigma = (profile.unwanted_noise_sigma + profile.avg_sigma * (1.0 - retain_weight) * 0.75)
+        .max(0.65);
+    let base_sigma = (eff_sigma * 1.65 * denoise_strength).clamp(0.8, 7.5);
     let enable_deblock = match source_repair {
         SourceRepairMode::Off | SourceRepairMode::Deband => false,
         SourceRepairMode::Deblock | SourceRepairMode::Full => true,
@@ -119,28 +154,27 @@ fn directional_bilateral_deblock(
     let blend_cap = (1.0 - retain_weight * 0.65).clamp(0.25, 1.0);
 
     out.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
-        if y == 0 || y >= height - 1 {
+        if y < 2 || y >= height - 2 {
             return;
         }
         let row_off = y * width;
         let b8y = (y / 8).min(b8_rows.saturating_sub(1));
         let on_y_bound = enable_deblock && (y % 8 == 0 || y % 8 == 7);
 
-        for x in 1..width - 1 {
+        for x in 2..width - 2 {
             let b8x = (x / 8).min(b8_cols.saturating_sub(1));
             let cdir = cdef_dirs[b8y * b8_cols + b8x];
             let em = edge_mask.map(|m| m[row_off + x]).unwrap_or(0.0);
 
-            // Smooth continuous coherence ramp [0.0..1.0] (no hard switching at dir_var == 10)
             let dir_coherence = ((cdir.dir_var - 18.0) / 24.0).clamp(0.0, 1.0);
-            if em > 0.88 && dir_coherence < 0.25 {
+            if em > 0.90 && dir_coherence < 0.25 {
                 continue;
             }
 
-            // If temporal MCTF had low match weight (camera shake), smoothly boost spatial cleaning
             let tw = temp_weights[row_off + x];
-            let shake_boost = if tw < 0.65 {
-                1.0 + (0.65 - tw) * 1.15
+            let low_temp = tw < 0.55;
+            let shake_boost = if low_temp {
+                1.0 + (0.55 - tw) * 1.45
             } else {
                 1.0
             };
@@ -159,10 +193,13 @@ fn directional_bilateral_deblock(
             let mut w_sum = 1.0f32;
             let mut acc = center;
 
-            for dy in -1isize..=1 {
+            // Widen radius to 5x5 only where camera shake reduced temporal support
+            let rad: isize = if low_temp { 2 } else { 1 };
+
+            for dy in -rad..=rad {
                 let ny = (y as isize + dy) as usize;
                 let nrow = ny * width;
-                for dx in -1isize..=1 {
+                for dx in -rad..=rad {
                     if dx == 0 && dy == 0 {
                         continue;
                     }
@@ -170,7 +207,11 @@ fn directional_bilateral_deblock(
                     let sample = plane[nrow + nx];
                     let diff = sample - center;
 
-                    let iso_w = if dx == 0 || dy == 0 { 0.85 } else { 0.60 };
+                    let iso_w = if dx.abs() <= 1 && dy.abs() <= 1 {
+                        if dx == 0 || dy == 0 { 0.85 } else { 0.60 }
+                    } else {
+                        0.32
+                    };
                     let dist_perp = (-(dx as f32) * ty + (dy as f32) * tx).abs();
                     let aligned_w = if dist_perp <= 0.75 { 1.0 } else { 0.15 };
                     let dir_w = iso_w * (1.0 - dir_coherence) + aligned_w * dir_coherence;
@@ -191,27 +232,6 @@ fn directional_bilateral_deblock(
     out
 }
 
-#[inline]
-fn sample_block_map_bilinear(map: &[f32], cols: usize, rows: usize, x: usize, y: usize) -> f32 {
-    let fx = ((x as f32) / 8.0 - 0.5).clamp(0.0, (cols - 1) as f32);
-    let fy = ((y as f32) / 8.0 - 0.5).clamp(0.0, (rows - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(cols - 1);
-    let y1 = (y0 + 1).min(rows - 1);
-    let wx = fx - (x0 as f32);
-    let wy = fy - (y0 as f32);
-
-    let v00 = map[y0 * cols + x0];
-    let v10 = map[y0 * cols + x1];
-    let v01 = map[y1 * cols + x0];
-    let v11 = map[y1 * cols + x1];
-
-    let top = v00 + (v10 - v00) * wx;
-    let bot = v01 + (v11 - v01) * wx;
-    top + (bot - top) * wy
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_and_degrain_frame(
     neighbors: &[Option<&YuvFrame>; 5],
@@ -222,7 +242,7 @@ pub fn denoise_and_degrain_frame(
     denoise_strength: f32,
     detail_protect: f32,
     spatial_clamp: bool,
-    transfer: TransferCurve,
+    _transfer: TransferCurve,
     source_repair: SourceRepairMode,
     is_duplicate_frame: bool,
     fade_dc_offset: f32,
@@ -236,18 +256,6 @@ pub fn denoise_and_degrain_frame(
     let b8_rows = (h / 8).max(1);
     let num_b8 = b8_cols * b8_rows;
 
-    let cdef_dirs: Vec<CdefDirection8x8> = (0..b8_rows)
-        .into_par_iter()
-        .flat_map(|by| {
-            let mut row = Vec::with_capacity(b8_cols);
-            for bx in 0..b8_cols {
-                let off = (by * 8) * w + (bx * 8);
-                row.push(cdef_find_dir_8x8(&curr.y[off..], w));
-            }
-            row
-        })
-        .collect();
-
     let y_spatial = if spatial_clamp && denoise_strength > 0.0 {
         spatial_impulse_clamp(&curr.y, w, h)
     } else {
@@ -258,7 +266,6 @@ pub fn denoise_and_degrain_frame(
 
     if denoise_strength <= 0.001 {
         let priors = build_frame_priors(
-            &curr.y,
             &y_spatial,
             w,
             b8_cols,
@@ -285,6 +292,33 @@ pub fn denoise_and_degrain_frame(
         return (out_frame, priors);
     }
 
+    // Prefilter before computing edge mask & CDEF orientations so noise/shake never mimics edges
+    let pref = gaussian_prefilter_3x3(&y_spatial, w, h);
+
+    let cdef_dirs: Vec<CdefDirection8x8> = (0..b8_rows)
+        .into_par_iter()
+        .flat_map(|by| {
+            let mut row = Vec::with_capacity(b8_cols);
+            for bx in 0..b8_cols {
+                let off = (by * 8) * w + (bx * 8);
+                row.push(cdef_find_dir_8x8(&pref[off..], w));
+            }
+            row
+        })
+        .collect();
+
+    let edge_mask = if protect_lines && detail_protect > 0.0 {
+        Some(compute_detail_protection_mask(
+            &pref,
+            w,
+            h,
+            detail_protect,
+            profile.texture_complexity,
+        ))
+    } else {
+        None
+    };
+
     let neighbor_slots: &[usize] = if mctf_radius >= 2 { &[0, 1, 3, 4] } else { &[1, 3] };
 
     let mvs: Vec<Option<MotionField>> = if is_duplicate_frame {
@@ -298,35 +332,26 @@ pub fn denoise_and_degrain_frame(
             .collect()
     };
 
-    let edge_mask = if protect_lines && detail_protect > 0.0 {
-        Some(compute_detail_protection_mask(
-            &y_spatial,
-            w,
-            h,
-            detail_protect,
-            profile.texture_complexity,
-        ))
-    } else {
-        None
-    };
-
     let strength = denoise_strength.clamp(0.05, 3.0);
-    let h_noise = ((profile.unwanted_noise_sigma * 2.4 + (profile.blockiness - 1.0).max(0.0) * 1.8)
-        * strength)
-        .clamp(0.8, 12.0);
-    let h_total = (((profile.unwanted_noise_sigma + profile.avg_sigma) * 2.6) * strength)
-        .clamp(h_noise, 24.0);
+    // Guarantee safe noise floor even if Scene Frame 0 was dark/clean
+    let floor_unwanted = profile.unwanted_noise_sigma.max(0.55);
+    let floor_total = (profile.unwanted_noise_sigma + profile.avg_sigma).max(1.25);
+
+    let h_noise = ((floor_unwanted * 2.5 + (profile.blockiness - 1.0).max(0.0) * 1.8) * strength)
+        .clamp(1.2, 12.0);
+    let h_total = ((floor_total * 2.7) * strength).clamp(h_noise, 24.0);
 
     let inv_2h_noise = 1.0 / (2.0 * h_noise * h_noise);
     let inv_2h_total = 1.0 / (2.0 * h_total * h_total);
-    let inv_2patch = 1.0 / (2.0 * (h_total * 2.2) * (h_total * 2.2));
+    let inv_2patch = 1.0 / (2.0 * (h_total * 2.5) * (h_total * 2.5));
 
+    let curr_mean: f32 = curr.y.iter().sum::<f32>() / (curr.y.len().max(1) as f32);
     let neighbor_means: Vec<f32> = neighbor_slots
         .iter()
         .map(|&slot| {
             neighbors[slot]
                 .map(|rf| rf.y.iter().sum::<f32>() / (rf.y.len().max(1) as f32))
-                .unwrap_or(profile.mean_luma)
+                .unwrap_or(curr_mean)
         })
         .collect();
 
@@ -360,15 +385,16 @@ pub fn denoise_and_degrain_frame(
                                 if mv.confidence > 0.08 {
                                     let fx = (x as f32) + mv.dx;
                                     let fy = (y as f32) + mv.dy;
-                                    let fade_shift = if fade_dc_offset.abs() > 0.75 {
-                                        profile.mean_luma - neighbor_means[mi]
+                                    // Correct fade shift strictly against current frame mean (never stale scene frame 0 mean)
+                                    let dc_delta = curr_mean - neighbor_means[mi];
+                                    let fade_shift = if fade_dc_offset.abs() > 0.75 && dc_delta.abs() < 12.0 {
+                                        dc_delta
                                     } else {
                                         0.0
                                     };
                                     let sample = (sample_bilinear(&ref_frame.y, w, h, fx, fy) + fade_shift)
                                         .clamp(0.0, 255.0);
 
-                                    // Soft Gaussian patch consistency instead of hard cutoff (prevents camera-shake blotches)
                                     let patch_guard = if x > 0 && x + 1 < w {
                                         let sl = (sample_bilinear(&ref_frame.y, w, h, fx - 1.0, fy) + fade_shift)
                                             .clamp(0.0, 255.0);
@@ -416,8 +442,9 @@ pub fn denoise_and_degrain_frame(
         y_mctf.copy_from_slice(&y_spatial);
     }
 
-    // Always run smooth 3x3 directional bilateral to catch low-temp-weight camera shake regions & frozen frames
-    let y_cand = directional_bilateral_deblock(
+    // Smooth adaptive spatial pass (3x3 normal, 5x5 where camera shake lowered temporal weight)
+    // Eliminates blotches without re-injecting raw noise via a raw-vs-clean variance brake.
+    let y_final = adaptive_bilateral_deblock(
         &y_mctf,
         &temp_weights,
         edge_mask.as_deref(),
@@ -432,65 +459,17 @@ pub fn denoise_and_degrain_frame(
         source_repair,
     );
 
-    // Perceptual daala_dist Brake with 3x3 grid smoothing + bilinear upsampling (zero 8x8 blotches)
-    let tau_detail = (220.0 * detail_protect.max(0.25)) + (profile.avg_sigma * profile.avg_sigma * 90.0);
-
-    let raw_alphas: Vec<f32> = (0..b8_rows)
-        .into_par_iter()
-        .flat_map(|by| {
-            let mut alphas = Vec::with_capacity(b8_cols);
-            for bx in 0..b8_cols {
-                let off = (by * 8) * w + (bx * 8);
-                let (d_dist, var_s, var_d) = daala_dist_8x8(&curr.y[off..], w, &y_cand[off..], w, transfer);
-                let contrast_drop = (var_s - var_d).max(0.0);
-                let brake = if d_dist > tau_detail && contrast_drop > 4.0 {
-                    (tau_detail / d_dist).clamp(0.25, 1.0)
-                } else {
-                    1.0
-                };
-                alphas.push(brake);
-            }
-            alphas
+    let denoise_alpha_8x8: Vec<f32> = (0..num_b8)
+        .map(|i| {
+            let bx = i % b8_cols;
+            let by = i / b8_cols;
+            let px = (by * 8 + 4).min(h - 1) * w + (bx * 8 + 4).min(w - 1);
+            let em = edge_mask.as_ref().map(|m| m[px]).unwrap_or(0.0);
+            ((1.0 - em) * (1.0 - retain_weight * 0.5) * strength.min(1.0)).clamp(0.0, 1.0)
         })
         .collect();
 
-    // Smooth 3x3 over 8x8 alpha map to prevent isolated noisy square patches
-    let mut smooth_alphas = raw_alphas.clone();
-    if b8_cols >= 3 && b8_rows >= 3 {
-        for by in 1..b8_rows - 1 {
-            for bx in 1..b8_cols - 1 {
-                let mut acc = 0.0f32;
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
-                        let w_k = if dx == 0 && dy == 0 { 2.0 } else { 1.0 };
-                        acc += w_k * raw_alphas[((by as isize + dy) as usize) * b8_cols + ((bx as isize + dx) as usize)];
-                    }
-                }
-                smooth_alphas[by * b8_cols + bx] = acc / 10.0;
-            }
-        }
-    }
-
-    let mut y_final = y_cand;
-    y_final.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
-        let row_off = y * w;
-        for x in 0..w {
-            let brake = sample_block_map_bilinear(&smooth_alphas, b8_cols, b8_rows, x, y);
-            if brake < 0.995 {
-                let orig = y_spatial[row_off + x];
-                let clean = row_out[x];
-                row_out[x] = orig + (clean - orig) * brake;
-            }
-        }
-    });
-
-    let denoise_alpha_8x8: Vec<f32> = smooth_alphas
-        .iter()
-        .map(|&brake| (brake * (1.0 - retain_weight * 0.5) * strength.min(1.0)).clamp(0.0, 1.0))
-        .collect();
-
     let priors = build_frame_priors(
-        &curr.y,
         &y_final,
         w,
         b8_cols,
@@ -599,7 +578,6 @@ pub fn denoise_and_degrain_frame(
 
 #[allow(clippy::too_many_arguments)]
 fn build_frame_priors(
-    _raw_y: &[f32],
     clean_y: &[f32],
     width: usize,
     b8_cols: usize,
