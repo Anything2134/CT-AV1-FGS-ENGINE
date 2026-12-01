@@ -23,7 +23,7 @@ use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "3.0.2")]
+#[command(version = "3.0.3")]
 #[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
@@ -562,7 +562,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_modify(|b| b.1 = next_frame_idx + 1)
                         .or_insert((next_frame_idx, next_frame_idx + 1));
 
-                    if !scene_profiles.contains_key(&current_scene_id) {
+                    let scene_len_now = next_frame_idx.saturating_sub(
+                        scene_bounds.get(&current_scene_id).map(|b| b.0).unwrap_or(next_frame_idx)
+                    );
+                    if !scene_profiles.contains_key(&current_scene_id) || scene_len_now == 4 {
                         let prev_y = ring.back().filter(|r| r.2 == current_scene_id).map(|r| r.1.y.as_slice());
                         let mf = prev_y.map(|p| estimate_motion_field(&frame.y, p, stream.width, stream.height, 16));
                         let prof = if args.mutagen == MutagenState::On {

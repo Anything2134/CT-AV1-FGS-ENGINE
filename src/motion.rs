@@ -100,9 +100,9 @@ pub fn downsample_2x(plane: &[f32], width: usize, height: usize) -> (Vec<f32>, u
     let mut out = vec![0.0f32; dw * dh];
 
     out.par_chunks_mut(dw).enumerate().for_each(|(dy, row)| {
-        let sy = (dy * 2).min(height - 2);
+        let sy = (dy * 2).min(height.saturating_sub(2));
         for dx in 0..dw {
-            let sx = (dx * 2).min(width - 2);
+            let sx = (dx * 2).min(width.saturating_sub(2));
             row[dx] = 0.25
                 * (plane[sy * width + sx]
                     + plane[sy * width + sx + 1]

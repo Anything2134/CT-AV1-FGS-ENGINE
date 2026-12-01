@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-3.0.0-green.svg)](https://github.com/Anything2134/CT-AV1-FGS-ENGINE)
+[![Version](https://img.shields.io/badge/version-3.0.3-green.svg)](https://github.com/Anything2134/CT-AV1-FGS-ENGINE)
 
 A standalone, psychovisual **AV1 Film Grain Synthesis (FGS)** profiler, **Daala-guided motion-compensated auto-denoiser/degrainer**, and **SVT-AV1 4.3.0+ grain event engine** written in pure Rust (`ct_fgs_engine` library + `ct-av1-fgs-engine` CLI).
 

@@ -151,7 +151,13 @@ fn adaptive_bilateral_deblock(
     let enable_deband = matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full);
 
     let inv_2s2 = 1.0 / (2.0 * base_sigma * base_sigma);
-    let blend_cap = (1.0 - retain_weight * 0.65).clamp(0.25, 1.0);
+    let noise_only_need = ((profile.unwanted_noise_sigma - 0.30).max(0.0) * 1.4
+        + if enable_deblock { 0.45 } else { 0.0 })
+        .clamp(0.0, 0.85);
+    let blend_cap = (1.0 - retain_weight).max(noise_only_need).clamp(0.0, 1.0);
+    if blend_cap <= 0.01 {
+        return out;
+    }
 
     out.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
         if y < 2 || y >= height - 2 {

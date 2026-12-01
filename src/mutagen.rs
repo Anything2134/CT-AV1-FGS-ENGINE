@@ -72,6 +72,20 @@ impl MutagenEngine {
         let total_pixels = (width * height).max(1) as f32;
         let frame_mean_luma = luma.iter().sum::<f32>() / total_pixels;
 
+        // Detect repeated/duplicate temporal frames (e.g. anime 2s/3s) so temporal diff == 0
+        // does not falsely erase genuine spatial film grain.
+        let is_duplicate_pair = if let Some(prev) = prev_luma {
+            let mut mad_acc = 0.0f32;
+            let mut cnt = 0usize;
+            for i in (0..luma.len().min(prev.len())).step_by(16) {
+                mad_acc += (luma[i] - prev[i]).abs();
+                cnt += 1;
+            }
+            (mad_acc / (cnt.max(1) as f32)) < 0.35
+        } else {
+            false
+        };
+
         let block_results: (Vec<BlockSample>, Vec<f32>) = {
             let raw: Vec<(Option<BlockSample>, f32)> = (0..blocks_y)
                 .into_par_iter()
@@ -218,7 +232,7 @@ impl MutagenEngine {
                         let sigma_detrend = abs_detrended[128] * 1.4826;
 
                         let mut sigma_eff = sigma_detrend;
-                        if let (Some(prev), Some(mf)) = (prev_luma, motion) {
+                        if let (Some(prev), Some(mf)) = (prev_luma.filter(|_| !is_duplicate_pair), motion) {
                             let mv_idx = by * mf.cols + bx;
                             if mv_idx < mf.vectors.len() {
                                 let mv = mf.vectors[mv_idx];
