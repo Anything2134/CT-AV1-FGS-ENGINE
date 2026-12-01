@@ -40,6 +40,8 @@ cd CT-AV1-FGS-ENGINE
 cargo build --release
 cargo install --path .
 
+```
+
 Key CLI Options
 
 | Flag                           | Values / Default                                           | Purpose                                                                         |
