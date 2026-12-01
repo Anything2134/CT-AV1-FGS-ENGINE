@@ -172,8 +172,8 @@ pub fn daala_dist_8x8(
     let var_d = ((sq_d / 64.0) - mean_d * mean_d).max(0.0);
 
     let hdr_w = hdr_perceptual_scale(mean_s, transfer);
-    let c1 = 20.0 * hdr_w;
-    let c2 = 400.0 * hdr_w * hdr_w;
+    let c1 = 25.0 * hdr_w;
+    let c2 = 156.25 * hdr_w * hdr_w;
 
     let ratio = (var_s + var_d + c1) / (2.0 * (var_s * var_d + c2).sqrt()).max(1e-6);
     let dist = sse * ratio;

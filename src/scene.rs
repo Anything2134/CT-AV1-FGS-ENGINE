@@ -4,11 +4,23 @@ use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FrameTransitionInfo {
     pub is_scenecut: bool,
     pub is_duplicate: bool,
     pub fade_dc_offset: f32,
+    pub fade_gain: f32,
+}
+
+impl Default for FrameTransitionInfo {
+    fn default() -> Self {
+        Self {
+            is_scenecut: false,
+            is_duplicate: false,
+            fade_dc_offset: 0.0,
+            fade_gain: 1.0,
+        }
+    }
 }
 
 pub fn estimate_intra_cost(plane: &[f32], width: usize, height: usize) -> f64 {
@@ -135,24 +147,66 @@ pub fn estimate_importance_block_diff(curr: &[f32], prev: &[f32], width: usize, 
     total_diff / ((bx_count * by_count).max(1) as f64)
 }
 
-/// Evaluates global DC drift (fade-in/fade-out) and exact duplicate frames (anime 2s/3s).
-pub fn analyze_frame_transition_stats(curr: &[f32], prev: &[f32]) -> (bool, f32) {
+/// Evaluates global DC drift, multiplicative fade gain (std_curr / std_prev), and duplicate frames
+/// with an 8x8 local max-MAD guard so eye blinks or lip movements in anime never false-trigger.
+pub fn analyze_frame_transition_stats(
+    curr: &[f32],
+    prev: &[f32],
+    width: usize,
+    height: usize,
+) -> (bool, f32, f32) {
     let n = curr.len().min(prev.len()).max(1) as f32;
     let mut sum_c = 0.0f32;
     let mut sum_p = 0.0f32;
+    let mut sq_c = 0.0f32;
+    let mut sq_p = 0.0f32;
     let mut raw_mad = 0.0f32;
 
     for (&c, &p) in curr.iter().zip(prev.iter()) {
         sum_c += c;
         sum_p += p;
+        sq_c += c * c;
+        sq_p += p * p;
         raw_mad += (c - p).abs();
     }
 
-    let dc_offset = (sum_c - sum_p) / n;
+    let mean_c = sum_c / n;
+    let mean_p = sum_p / n;
+    let dc_offset = mean_c - mean_p;
     let mean_mad = raw_mad / n;
-    let is_duplicate = mean_mad < 0.35 && dc_offset.abs() < 0.25;
 
-    (is_duplicate, dc_offset)
+    let std_c = ((sq_c / n) - mean_c * mean_c).max(0.0).sqrt();
+    let std_p = ((sq_p / n) - mean_p * mean_p).max(0.0).sqrt();
+    let fade_gain = if std_p > 2.5 && std_c > 2.5 && dc_offset.abs() > 0.65 {
+        (std_c / std_p).clamp(0.75, 1.35)
+    } else {
+        1.0
+    };
+
+    // Per-8x8 block max MAD check prevents small local animations (eye blink / mouth) from triggering duplicate
+    let mut max_block_mad_8x8 = 0.0f32;
+    if mean_mad < 0.35 && dc_offset.abs() < 0.25 && width >= 8 && height >= 8 {
+        let bx_count = width / 8;
+        let by_count = height / 8;
+        for by in 0..by_count {
+            for bx in 0..bx_count {
+                let mut b_sad = 0.0f32;
+                for r in 0..8 {
+                    let row = (by * 8 + r) * width + (bx * 8);
+                    for c in 0..8 {
+                        b_sad += (curr[row + c] - prev[row + c]).abs();
+                    }
+                }
+                let b_mad = b_sad / 64.0;
+                if b_mad > max_block_mad_8x8 {
+                    max_block_mad_8x8 = b_mad;
+                }
+            }
+        }
+    }
+
+    let is_duplicate = mean_mad < 0.35 && max_block_mad_8x8 < 1.25 && dc_offset.abs() < 0.25;
+    (is_duplicate, dc_offset, fade_gain)
 }
 
 pub struct SceneDetector {
@@ -174,7 +228,6 @@ impl SceneDetector {
         }
     }
 
-    /// Evaluates scene cuts, duplicate frames (anime 2s/3s), and global fade DC offset.
     pub fn evaluate_frame(
         &mut self,
         luma: &[f32],
@@ -189,13 +242,15 @@ impl SceneDetector {
             return FrameTransitionInfo::default();
         };
 
-        let (is_duplicate, fade_dc_offset) = analyze_frame_transition_stats(&curr_ds, prev_ds);
+        let (is_duplicate, fade_dc_offset, fade_gain) =
+            analyze_frame_transition_stats(&curr_ds, prev_ds, dw, dh);
         if is_duplicate {
             self.prev_ds = Some(curr_ds);
             return FrameTransitionInfo {
                 is_scenecut: false,
                 is_duplicate: true,
                 fade_dc_offset: 0.0,
+                fade_gain: 1.0,
             };
         }
 
@@ -208,6 +263,7 @@ impl SceneDetector {
                 is_scenecut: true,
                 is_duplicate: false,
                 fade_dc_offset,
+                fade_gain,
             };
         }
 
@@ -217,25 +273,29 @@ impl SceneDetector {
                 is_scenecut: false,
                 is_duplicate: false,
                 fade_dc_offset,
+                fade_gain,
             };
         }
 
-        // Remove global fade DC offset before checking structural cut to prevent false cuts during fades
-        let curr_dc_comp: Vec<f32> = if fade_dc_offset.abs() > 1.2 {
+        // Normalize multiplicative gain & additive DC drift during fades before checking cut
+        let curr_comp: Vec<f32> = if fade_dc_offset.abs() > 1.0 || (fade_gain - 1.0).abs() > 0.03 {
+            let mean_c = curr_ds.iter().sum::<f32>() / (curr_ds.len().max(1) as f32);
+            let mean_p = mean_c - fade_dc_offset;
+            let inv_gain = 1.0 / fade_gain.max(0.5);
             curr_ds
                 .iter()
-                .map(|&p| (p - fade_dc_offset).clamp(0.0, 255.0))
+                .map(|&p| (mean_p + (p - mean_c) * inv_gain).clamp(0.0, 255.0))
                 .collect()
         } else {
             curr_ds.clone()
         };
 
         let (intra_cost, (inter_cost, (imp_diff, hist_dist))) = rayon::join(
-            || estimate_intra_cost(&curr_dc_comp, dw, dh),
+            || estimate_intra_cost(&curr_comp, dw, dh),
             || {
                 rayon::join(
                     || {
-                        let mf = estimate_motion_field(&curr_dc_comp, prev_ds, dw, dh, 16);
+                        let mf = estimate_motion_field(&curr_comp, prev_ds, dw, dh, 16);
                         if mf.vectors.is_empty() {
                             0.0
                         } else {
@@ -245,8 +305,8 @@ impl SceneDetector {
                     },
                     || {
                         rayon::join(
-                            || estimate_importance_block_diff(&curr_dc_comp, prev_ds, dw, dh),
-                            || compute_hist_distance(&curr_dc_comp, prev_ds),
+                            || estimate_importance_block_diff(&curr_comp, prev_ds, dw, dh),
+                            || compute_hist_distance(&curr_comp, prev_ds),
                         )
                     },
                 )
@@ -283,6 +343,7 @@ impl SceneDetector {
             is_scenecut: is_cut,
             is_duplicate: false,
             fade_dc_offset,
+            fade_gain,
         }
     }
 }

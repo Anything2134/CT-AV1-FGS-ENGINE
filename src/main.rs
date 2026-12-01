@@ -23,7 +23,7 @@ use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "3.0.3")]
+#[command(version = "3.1.0")]
 #[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
@@ -41,7 +41,7 @@ struct Args {
     #[arg(long, value_enum, default_value = "auto", help = "Source compression artifact repair mode (auto, off, deblock, deband, full)")]
     source_repair: SourceRepairMode,
 
-    #[arg(long, value_enum, help = "Force content type classification (2d, 3d, live_action)")]
+    #[arg(long, value_enum, help = "Force content type classification (2d, 3d, live_action, screen)")]
     force_type: Option<ContentType>,
 
     #[arg(long, help = "Analyze and replicate existing real film grain from source (1:1 clone)")]
@@ -107,7 +107,7 @@ struct Args {
     #[arg(long, default_value_t = 1.0, help = "MCTF + Directional Bilateral denoiser strength (1.0 = full auto, 0.5 = gentle, 0.0 = off)")]
     denoise_strength: f32,
 
-    #[arg(long, alias = "adv-detail-protect", default_value_t = 1.0, help = "Daala/Scharr edge & texture protection scale (higher preserves more detail)")]
+    #[arg(long, alias = "adv-detail-protect", default_value_t = 1.0, help = "Scharr/CDEF edge & texture protection scale (higher preserves more detail)")]
     denoise_detail_protect: f32,
 
     #[arg(long, help = "Disable 3x3 spatial mosquito/impulse clamp in native denoiser")]
@@ -174,7 +174,12 @@ fn build_entry_for_profile(
     let seed = deterministic_grain_seed(args.grain_seed, scene_id, start_f);
     let restricted_range = effective_range != ColorRange::Full;
 
-    if grain_off {
+    let auto_screen_scene = prof.screen_score > 0.60
+        && args.tune == TuneProfile::Auto
+        && args.force_type.is_none()
+        && args.grain == GrainPolicy::Auto
+        && !eff_tune_grain;
+    if grain_off || content_type == ContentType::Screen || auto_screen_scene {
         return FgsTableEntry {
             start_frame: start_f,
             end_frame: end_f,
@@ -202,6 +207,16 @@ fn build_entry_for_profile(
                 target_iso.map(|i| (i as f32 / 100.0).sqrt()).unwrap_or(1.0)
             };
             let ar_len_c = 2 * (prof.lag as usize) * ((prof.lag as usize) + 1) + 1;
+            let cb_ar = if prof.ar_coeffs_cb.len() == ar_len_c {
+                prof.ar_coeffs_cb.clone()
+            } else {
+                vec![0; ar_len_c]
+            };
+            let cr_ar = if prof.ar_coeffs_cr.len() == ar_len_c {
+                prof.ar_coeffs_cr.clone()
+            } else {
+                vec![0; ar_len_c]
+            };
             return FgsTableEntry {
                 start_frame: start_f,
                 end_frame: end_f,
@@ -209,8 +224,8 @@ fn build_entry_for_profile(
                 update_grain: true,
                 lag: prof.lag,
                 ar_coeffs_y: prof.ar_coeffs_y.clone(),
-                ar_coeffs_cb: vec![0; ar_len_c],
-                ar_coeffs_cr: vec![0; ar_len_c],
+                ar_coeffs_cb: cb_ar,
+                ar_coeffs_cr: cr_ar,
                 points_sy: prof.profile_sy.clone(),
                 points_cb: prof.profile_cb.clone(),
                 points_cr: prof.profile_cr.clone(),
@@ -309,6 +324,8 @@ fn smooth_profile(window: &mut VecDeque<GrainProfile>, current: GrainProfile, ma
     GrainProfile {
         lag: current.lag,
         ar_coeffs_y: current.ar_coeffs_y,
+        ar_coeffs_cb: current.ar_coeffs_cb,
+        ar_coeffs_cr: current.ar_coeffs_cr,
         profile_sy: current.profile_sy,
         profile_cb: current.profile_cb,
         profile_cr: current.profile_cr,
@@ -317,9 +334,13 @@ fn smooth_profile(window: &mut VecDeque<GrainProfile>, current: GrainProfile, ma
         chroma_sigma: window.iter().map(|p| p.chroma_sigma).sum::<f32>() / len_f,
         unwanted_noise_sigma: window.iter().map(|p| p.unwanted_noise_sigma).sum::<f32>() / len_f,
         blockiness: window.iter().map(|p| p.blockiness).sum::<f32>() / len_f,
+        blockiness_map_16x16: current.blockiness_map_16x16,
+        block_cols_16: current.block_cols_16,
+        block_rows_16: current.block_rows_16,
         mean_luma: window.iter().map(|p| p.mean_luma).sum::<f32>() / len_f,
         texture_complexity: window.iter().map(|p| p.texture_complexity).sum::<f32>() / len_f,
         hf_ratio: window.iter().map(|p| p.hf_ratio).sum::<f32>() / len_f,
+        screen_score: window.iter().map(|p| p.screen_score).sum::<f32>() / len_f,
     }
 }
 
@@ -336,15 +357,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input_path = args.input.as_ref().ok_or("Input path (-i / --input) is required")?;
 
-    // Resolve two-layer progressive UX policies (--tune, --grain) alongside explicit overrides
-    let (eff_tune_grain, eff_fg_full, eff_forced_full, default_retain, grain_off) = match args.grain {
+    let (eff_tune_grain, eff_fg_full, eff_forced_full, default_retain, mut grain_off) = match args.grain {
         GrainPolicy::Hybrid => (true, true, args.forced_fg_search_full, 50.0, false),
         GrainPolicy::Preserve => (false, false, false, 100.0, true),
         GrainPolicy::Synthesize => (true, true, false, 0.0, false),
         GrainPolicy::Off => (false, false, false, 0.0, true),
         GrainPolicy::Auto => {
             if args.tune == TuneProfile::Screen || args.tune == TuneProfile::Clean {
-                (args.tune_grain, args.fg_search_full, args.forced_fg_search_full, 0.0, !args.tune_grain && !args.forced_fg_search_full && args.iso.is_none() && args.photon_noise.is_none())
+                (
+                    args.tune_grain,
+                    args.fg_search_full,
+                    args.forced_fg_search_full,
+                    0.0,
+                    !args.tune_grain && !args.forced_fg_search_full && args.iso.is_none() && args.photon_noise.is_none(),
+                )
             } else {
                 (args.tune_grain, args.fg_search_full, args.forced_fg_search_full, 0.0, false)
             }
@@ -378,12 +404,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let eff_denoise_strength = if args.tune == TuneProfile::Screen || args.grain == GrainPolicy::Preserve {
-        0.0
-    } else {
-        args.denoise_strength
-    };
-
     let eff_protect_lines = match args.tune {
         TuneProfile::Anime => true,
         _ => args.protect_lines,
@@ -391,7 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let target_iso: Option<u32> = args.iso.or_else(|| args.photon_noise.map(|n| (n as u32) * 100));
 
-    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.0.2 (Pre-Prometheus Public Release | Apache-2.0)...");
+    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.1.0 (Prometheus-Ready | Apache-2.0)...");
     let mut stream = Y4mStream::from_input(input_path)?;
     let is_monochrome = stream.subsampling == ChromaSubsampling::Gray;
 
@@ -427,18 +447,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let retention_scale = compute_fgs_retention_scale(eff_grain_retain, args.fgs_balance);
-    if eff_grain_retain > 0.0 || args.output_y4m.is_some() || args.export_vs_profile.is_some() {
-        eprintln!(
-            "    - Tune: {:?} | Grain Policy: {:?} | Retention: {:.1}% | FGS Scale: {:.3} | Denoise: {:.2}x",
-            args.tune, args.grain, eff_grain_retain, retention_scale, eff_denoise_strength
-        );
-    }
+    let dense_mode = args.output_y4m.is_some() || args.export_priors.is_some();
 
     let mutagen_engine = MutagenEngine::new(
         args.no_noise_bias == 1,
         digital_noise_mode,
         effective_transfer,
         args.grain_chroma,
+        dense_mode,
     );
     if args.mutagen == MutagenState::Off {
         eprintln!("[!] WARNING: Mutagen module is OFF. Using fallback analysis.");
@@ -449,6 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(ct) => Some(ct),
         None => match args.tune {
             TuneProfile::Anime => Some(ContentType::TwoD),
+            TuneProfile::Screen => Some(ContentType::Screen),
             TuneProfile::Film | TuneProfile::Hdr => Some(ContentType::LiveAction),
             _ => None,
         },
@@ -461,11 +478,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut lookahead_queue: VecDeque<GrainProfile> = VecDeque::new();
 
     if let Some(ref y4m_out_path) = args.output_y4m {
-        eprintln!(
-            "[*] Native Rust Daala-Guided MCTF + Directional Bilateral Denoiser -> {}",
-            y4m_out_path.display()
-        );
-        let mut y4m_writer = Y4mWriter::create(y4m_out_path, &stream.raw_header_line, stream.bit_depth, args.dither)?;
+        let mut eff_denoise_strength = if args.tune == TuneProfile::Screen || args.grain == GrainPolicy::Preserve {
+            0.0
+        } else {
+            args.denoise_strength
+        };
 
         let provided_scenes = if let Some(ref sc_path) = args.scenes {
             Some(parse_av1an_scenes(sc_path)?)
@@ -474,8 +491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let mut scene_detector = SceneDetector::new(12, 300);
-        // Deterministic BTreeMap (Invariant V)
-        let mut ring: VecDeque<(usize, YuvFrame, usize, bool, f32)> = VecDeque::new();
+        let mut ring: VecDeque<(usize, YuvFrame, usize, bool, f32, f32)> = VecDeque::new();
         let mut scene_bounds: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         let mut scene_profiles: BTreeMap<usize, GrainProfile> = BTreeMap::new();
         let mut current_scene_id = 0usize;
@@ -489,6 +505,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("[*] Content type auto-detected: {:?}", auto);
                     auto
                 });
+
+                if ctype == ContentType::Screen && args.tune == TuneProfile::Auto {
+                    eff_denoise_strength = 0.0;
+                    if args.grain == GrainPolicy::Auto && !args.tune_grain {
+                        grain_off = true;
+                    }
+                }
 
                 let trans = scene_detector.evaluate_frame(&frame.y, stream.width, stream.height, next_frame_idx);
                 let is_cut = if let Some(ref scenes) = provided_scenes {
@@ -509,26 +532,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_modify(|b| b.1 = next_frame_idx + 1)
                     .or_insert((next_frame_idx, next_frame_idx + 1));
 
-                if !scene_profiles.contains_key(&current_scene_id) {
+                let scene_len_now = next_frame_idx.saturating_sub(
+                    scene_bounds.get(&current_scene_id).map(|b| b.0).unwrap_or(next_frame_idx),
+                );
+                if !scene_profiles.contains_key(&current_scene_id) || scene_len_now == 4 {
                     let analysis_ctype = if is_tuning_active && args.force_bypass >= 1 {
                         ContentType::LiveAction
                     } else {
                         ctype
                     };
+                    let prev_y = ring.back().filter(|r| r.2 == current_scene_id).map(|r| r.1.y.as_slice());
+                    let mf = prev_y.map(|p| estimate_motion_field(&frame.y, p, stream.width, stream.height, 16));
                     let prof = if args.mutagen == MutagenState::On {
-                        mutagen_engine.analyze_frame(&frame.y, Some(&frame), None, None, stream.width, stream.height, analysis_ctype)
+                        mutagen_engine.analyze_frame(&frame.y, Some(&frame), prev_y, mf.as_ref(), stream.width, stream.height, analysis_ctype)
                     } else {
                         fallback_analyze_frame(&frame.y, stream.width, stream.height)
                     };
                     scene_profiles.insert(current_scene_id, smooth_profile(&mut lookahead_queue, prof, lookahead_window));
                 }
 
-                ring.push_back((next_frame_idx, frame, current_scene_id, trans.is_duplicate, trans.fade_dc_offset));
+                ring.push_back((
+                    next_frame_idx,
+                    frame,
+                    current_scene_id,
+                    trans.is_duplicate,
+                    trans.fade_dc_offset,
+                    trans.fade_gain,
+                ));
                 next_frame_idx += 1;
             } else {
                 eof_reached = true;
             }
         }
+
+        eprintln!(
+            "[*] Native Rust Daala-Guided MCTF + Directional Bilateral + Debander (Strength: {:.2}x, Radius: {}) -> {}",
+            eff_denoise_strength, args.mctf_radius, y4m_out_path.display()
+        );
+        let mut y4m_writer = Y4mWriter::create(y4m_out_path, &stream.raw_header_line, stream.bit_depth, args.dither)?;
 
         let content_type = content_type_opt.unwrap_or(ContentType::LiveAction);
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
@@ -539,6 +580,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let mut center_pos = 0usize;
+        let mut prev_cleaned: Option<(YuvFrame, FramePriors)> = None;
 
         while center_pos < ring.len() {
             while ring.len() - center_pos <= 2 && !eof_reached {
@@ -563,7 +605,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .or_insert((next_frame_idx, next_frame_idx + 1));
 
                     let scene_len_now = next_frame_idx.saturating_sub(
-                        scene_bounds.get(&current_scene_id).map(|b| b.0).unwrap_or(next_frame_idx)
+                        scene_bounds.get(&current_scene_id).map(|b| b.0).unwrap_or(next_frame_idx),
                     );
                     if !scene_profiles.contains_key(&current_scene_id) || scene_len_now == 4 {
                         let prev_y = ring.back().filter(|r| r.2 == current_scene_id).map(|r| r.1.y.as_slice());
@@ -576,58 +618,108 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scene_profiles.insert(current_scene_id, smooth_profile(&mut lookahead_queue, prof, lookahead_window));
                     }
 
-                    ring.push_back((next_frame_idx, frame, current_scene_id, trans.is_duplicate, trans.fade_dc_offset));
+                    ring.push_back((
+                        next_frame_idx,
+                        frame,
+                        current_scene_id,
+                        trans.is_duplicate,
+                        trans.fade_dc_offset,
+                        trans.fade_gain,
+                    ));
                     next_frame_idx += 1;
                 } else {
                     eof_reached = true;
                 }
             }
 
-            let (c_idx, ref c_frame, c_sid, is_dup, fade_dc) = ring[center_pos];
-            let get_same_scene = |offset: isize| -> Option<&YuvFrame> {
-                let pos = center_pos as isize + offset;
-                if pos >= 0 && (pos as usize) < ring.len() && ring[pos as usize].2 == c_sid {
-                    Some(&ring[pos as usize].1)
+            let (c_idx, ref c_frame, c_sid, is_dup, fade_dc, fade_g) = ring[center_pos];
+
+            // Fix duplicate-frame flicker: directly emit bit-identical t-1 cleaned frame when is_dup == true
+            let (cleaned_frame, priors) = if is_dup {
+                if let Some((ref prev_f, ref prev_p)) = prev_cleaned {
+                    let mut p_dup = prev_p.clone();
+                    p_dup.frame_idx = c_idx as u64;
+                    p_dup.is_duplicate_frame = true;
+                    p_dup.fade_dc_offset = 0.0;
+                    p_dup.fade_gain = 1.0;
+                    (prev_f.clone(), p_dup)
                 } else {
-                    None
+                    let neighbors: [Option<&YuvFrame>; 5] = [None, None, Some(c_frame), None, None];
+                    let prof_ref = &scene_profiles[&c_sid];
+                    denoise_and_degrain_frame(
+                        &neighbors,
+                        prof_ref,
+                        c_idx as u64,
+                        eff_grain_retain,
+                        eff_protect_lines,
+                        eff_denoise_strength,
+                        args.denoise_detail_protect,
+                        !args.no_spatial_clamp,
+                        effective_transfer,
+                        args.source_repair,
+                        is_dup,
+                        fade_dc,
+                        fade_g,
+                        args.mctf_radius,
+                    )
                 }
+            } else {
+                let get_same_scene = |offset: isize| -> Option<&YuvFrame> {
+                    let pos = center_pos as isize + offset;
+                    if pos >= 0 && (pos as usize) < ring.len() && ring[pos as usize].2 == c_sid {
+                        Some(&ring[pos as usize].1)
+                    } else {
+                        None
+                    }
+                };
+
+                let neighbors: [Option<&YuvFrame>; 5] = [
+                    get_same_scene(-2),
+                    get_same_scene(-1),
+                    Some(c_frame),
+                    get_same_scene(1),
+                    get_same_scene(2),
+                ];
+
+                let prof_ref = &scene_profiles[&c_sid];
+                let scene_denoise_strength = if prof_ref.screen_score > 0.60
+                    && args.tune == TuneProfile::Auto
+                    && args.force_type.is_none()
+                {
+                    0.0
+                } else {
+                    eff_denoise_strength
+                };
+                denoise_and_degrain_frame(
+                    &neighbors,
+                    prof_ref,
+                    c_idx as u64,
+                    eff_grain_retain,
+                    eff_protect_lines,
+                    scene_denoise_strength,
+                    args.denoise_detail_protect,
+                    !args.no_spatial_clamp,
+                    effective_transfer,
+                    args.source_repair,
+                    is_dup,
+                    fade_dc,
+                    fade_g,
+                    args.mctf_radius,
+                )
             };
 
-            let neighbors: [Option<&YuvFrame>; 5] = [
-                get_same_scene(-2),
-                get_same_scene(-1),
-                Some(c_frame),
-                get_same_scene(1),
-                get_same_scene(2),
-            ];
-
-            let prof_ref = &scene_profiles[&c_sid];
-            let (cleaned_frame, priors) = denoise_and_degrain_frame(
-                &neighbors,
-                prof_ref,
-                c_idx as u64,
-                eff_grain_retain,
-                eff_protect_lines,
-                eff_denoise_strength,
-                args.denoise_detail_protect,
-                !args.no_spatial_clamp,
-                effective_transfer,
-                args.source_repair,
-                is_dup,
-                fade_dc,
-                args.mctf_radius,
-            );
             y4m_writer.write_frame(&cleaned_frame)?;
             if args.export_priors.is_some() {
-                priors_log.push(priors);
+                priors_log.push(priors.clone());
             }
+            prev_cleaned = Some((cleaned_frame, priors));
 
             if c_idx % 120 == 0 {
                 eprintln!(
                     "    - MCTF Emitted Frame {} (Scene {}{})",
                     c_idx,
                     c_sid + 1,
-                    if is_dup { ", dup" } else { "" }
+                    if is_dup { ", dup-clone" } else { "" }
                 );
             }
 
@@ -675,6 +767,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[*] Content type auto-detected: {:?}", auto);
             auto
         };
+
+        if content_type == ContentType::Screen && args.tune == TuneProfile::Auto && args.grain == GrainPolicy::Auto && !args.tune_grain {
+            grain_off = true;
+        }
 
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
             let eff_int = if args.force_bypass == 1 {
@@ -749,7 +845,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, eff_denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, args.denoise_strength));
 
                 if idx % 10 == 0 || idx == segments.len() - 1 {
                     eprintln!(
@@ -813,7 +909,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stream.width,
                         stream.height,
                     ));
-                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
+                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
 
                     eprintln!(
                         "    - Native Scene {} [{}..{}]: Luma={:.1} | Grain={:.2} | Lag={}",
@@ -876,7 +972,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
             }
         }
     } else {
@@ -892,6 +988,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[*] Content type auto-detected: {:?}", auto);
             auto
         };
+
+        if content_type == ContentType::Screen && args.tune == TuneProfile::Auto && args.grain == GrainPolicy::Auto && !args.tune_grain {
+            grain_off = true;
+        }
 
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
             let eff_int = if args.force_bypass == 1 { 1.0 } else { args.intensity };
@@ -931,7 +1031,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stream.width,
             stream.height,
         );
-        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, eff_denoise_strength));
+        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, args.denoise_strength));
         entries.push(entry);
     }
 

@@ -196,8 +196,6 @@ impl Y4mStream {
                     detected_transfer = TransferCurve::Pq;
                 } else if upper.contains("HLG") || upper.contains("B67") {
                     detected_transfer = TransferCurve::Hlg;
-                } else if upper.contains("BT2020") && bit_depth >= 10 {
-                    detected_transfer = TransferCurve::Pq;
                 }
             } else if let Some(xr) = token.strip_prefix("XCOLORRANGE=") {
                 if xr.eq_ignore_ascii_case("FULL") {
@@ -265,9 +263,9 @@ impl Y4mStream {
         if self.bytes_per_sample == 1 {
             raw.iter().map(|&p| p as f32).collect()
         } else {
-            let max_val = ((1u32 << self.bit_depth) - 1) as f32;
+            let inv_shift = 1.0 / ((1u32 << self.bit_depth.saturating_sub(8)) as f32);
             raw.chunks_exact(2)
-                .map(|c| (u16::from_le_bytes([c[0], c[1]]) as f32 / max_val) * 255.0)
+                .map(|c| (u16::from_le_bytes([c[0], c[1]]) as f32) * inv_shift)
                 .collect()
         }
     }
@@ -402,7 +400,7 @@ impl Y4mWriter {
             }
         } else {
             let max_val = ((1u32 << self.bit_depth) - 1) as f32;
-            let scale = max_val / 255.0;
+            let scale = (1u32 << self.bit_depth.saturating_sub(8)) as f32;
             for (idx, &p) in plane.iter().enumerate() {
                 let d = if self.dither {
                     let y = (idx / width) & 3;

@@ -1,8 +1,9 @@
 use crate::daala::{cdef_find_dir_8x8, hdr_perceptual_scale};
 use crate::motion::sample_bilinear;
+use crate::scene::analyze_frame_transition_stats;
 use crate::types::{
-    ChromaSubsampling, ColorRange, ContentType, GrainChromaMode, GrainProfile, MotionField,
-    TransferCurve, YuvFrame,
+    ChromaSubsampling, ColorRange, ContentType, F32PlaneView, GrainChromaMode, GrainProfile,
+    MotionField, PlaneSource10, TransferCurve, YuvFrame,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -23,6 +24,7 @@ pub struct MutagenEngine {
     pub digital_mode: Option<u8>,
     pub transfer: TransferCurve,
     pub grain_chroma: GrainChromaMode,
+    pub dense_mode: bool,
 }
 
 impl MutagenEngine {
@@ -31,18 +33,18 @@ impl MutagenEngine {
         digital_mode: Option<u8>,
         transfer: TransferCurve,
         grain_chroma: GrainChromaMode,
+        dense_mode: bool,
     ) -> Self {
         Self {
             no_noise_bias,
             digital_mode,
             transfer,
             grain_chroma,
+            dense_mode,
         }
     }
 
-    /// Analyzes frame noise using Scharr + Daala 8-angle CDEF directional rejection,
-    /// 2D planar detrending, Immerkaer MAD, 8x8 DCT blockiness, motion-compensated
-    /// temporal residual verification, HDR PQ/HLG scaling, NLM consensus, and Yule-Walker AR.
+    /// Standard `&[f32]` entry point wrapping the zero-copy `PlaneSource10` analyzer.
     pub fn analyze_frame(
         &self,
         luma: &[f32],
@@ -53,271 +55,340 @@ impl MutagenEngine {
         height: usize,
         ctype: ContentType,
     ) -> GrainProfile {
+        let view = F32PlaneView {
+            data: luma,
+            width,
+            height,
+        };
+        self.analyze_plane(&view, yuv_opt, prev_luma, motion, ctype)
+    }
+
+    /// Zero-copy generic `PlaneSource10` analyzer: runs identically on `F32PlaneView` or
+    /// `rav1e`'s native 10-bit `PlaneView10<'a>` without cloning 50 MB frames.
+    pub fn analyze_plane<P: PlaneSource10>(
+        &self,
+        luma_view: &P,
+        yuv_opt: Option<&YuvFrame>,
+        prev_luma: Option<&[f32]>,
+        motion: Option<&MotionField>,
+        ctype: ContentType,
+    ) -> GrainProfile {
+        let width = luma_view.width();
+        let height = luma_view.height();
+        if width < 16 || height < 16 {
+            let mut tmp = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    tmp.push(luma_view.sample_norm(x, y));
+                }
+            }
+            return fallback_analyze_frame(&tmp, width, height);
+        }
         let block_size = 16usize;
-        let blocks_x = width / block_size;
-        let blocks_y = height / block_size;
+        let blocks_x = (width / block_size).max(1);
+        let blocks_y = (height / block_size).max(1);
+        let step_x = if self.dense_mode { 1usize } else { 2usize };
 
         let max_edge = match ctype {
             ContentType::TwoD => 2.8f32,
             ContentType::ThreeD => 4.2f32,
             ContentType::LiveAction => 5.5f32,
+            ContentType::Screen => 2.5f32,
         };
 
         let cdef_dir_thresh = match ctype {
             ContentType::TwoD => 12.0f32,
             ContentType::ThreeD => 18.0f32,
             ContentType::LiveAction => 28.0f32,
+            ContentType::Screen => 10.0f32,
         };
 
-        let total_pixels = (width * height).max(1) as f32;
-        let frame_mean_luma = luma.iter().sum::<f32>() / total_pixels;
-
-        // Detect repeated/duplicate temporal frames (e.g. anime 2s/3s) so temporal diff == 0
-        // does not falsely erase genuine spatial film grain.
         let is_duplicate_pair = if let Some(prev) = prev_luma {
-            let mut mad_acc = 0.0f32;
-            let mut cnt = 0usize;
-            for i in (0..luma.len().min(prev.len())).step_by(16) {
-                mad_acc += (luma[i] - prev[i]).abs();
-                cnt += 1;
+            let mut luma_ds = Vec::with_capacity((width / 4) * (height / 4));
+            let mut prev_ds = Vec::with_capacity((width / 4) * (height / 4));
+            let dw = width / 4;
+            let dh = height / 4;
+            for y in 0..dh {
+                for x in 0..dw {
+                    luma_ds.push(luma_view.sample_norm(x * 4, y * 4));
+                    prev_ds.push(prev[(y * 4) * width + (x * 4)]);
+                }
             }
-            (mad_acc / (cnt.max(1) as f32)) < 0.35
+            analyze_frame_transition_stats(&luma_ds, &prev_ds, dw, dh).0
         } else {
             false
         };
 
-        let block_results: (Vec<BlockSample>, Vec<f32>) = {
-            let raw: Vec<(Option<BlockSample>, f32)> = (0..blocks_y)
-                .into_par_iter()
-                .flat_map(|by| {
-                    let mut local = Vec::new();
-                    for bx in (0..blocks_x).step_by(2) {
-                        let y_start = by * block_size;
-                        let x_start = bx * block_size;
+        let row_stats: Vec<(Vec<(usize, BlockSample)>, Vec<(usize, f32, f32, bool)>, f32)> = (0..blocks_y)
+            .into_par_iter()
+            .map(|by| {
+                let mut row_samples = Vec::new();
+                let mut row_meta = Vec::new();
+                let mut row_luma_acc = 0.0f32;
+                let mut blk = [0.0f32; 256];
 
-                        // Check Daala 8-angle CDEF directional variance on the four 8x8 quadrants
-                        let mut max_cdef_dir_var = 0.0f32;
-                        for qy in 0..2 {
-                            for qx in 0..2 {
-                                let off = (y_start + qy * 8) * width + (x_start + qx * 8);
-                                let d = cdef_find_dir_8x8(&luma[off..], width);
-                                if d.dir_var > max_cdef_dir_var {
-                                    max_cdef_dir_var = d.dir_var;
-                                }
-                            }
-                        }
+                for bx in (0..blocks_x).step_by(step_x) {
+                    let y_start = by * block_size;
+                    let x_start = bx * block_size;
 
-                        if max_cdef_dir_var > cdef_dir_thresh * 4.5 {
-                            local.push((None, max_edge * 1.5));
-                            continue;
-                        }
+                    let mut sum = 0.0f32;
+                    let mut sum_x = 0.0f32;
+                    let mut sum_y = 0.0f32;
+                    let mut sq_sum = 0.0f32;
 
-                        let mut scharr_acc = 0.0f32;
-                        let mut scharr_max = 0.0f32;
-                        let mut imm_abs = Vec::with_capacity(14 * 14);
-
-                        for y in 1..block_size - 1 {
-                            for x in 1..block_size - 1 {
-                                let row0 = (y_start + y - 1) * width + x_start;
-                                let row1 = (y_start + y) * width + x_start;
-                                let row2 = (y_start + y + 1) * width + x_start;
-
-                                let p00 = luma[row0 + x - 1];
-                                let p01 = luma[row0 + x];
-                                let p02 = luma[row0 + x + 1];
-                                let p10 = luma[row1 + x - 1];
-                                let p11 = luma[row1 + x];
-                                let p12 = luma[row1 + x + 1];
-                                let p20 = luma[row2 + x - 1];
-                                let p21 = luma[row2 + x];
-                                let p22 = luma[row2 + x + 1];
-
-                                let gx = -3.0 * p00 + 3.0 * p02 - 10.0 * p10 + 10.0 * p12 - 3.0 * p20 + 3.0 * p22;
-                                let gy = -3.0 * p00 - 10.0 * p01 - 3.0 * p02 + 3.0 * p20 + 10.0 * p21 + 3.0 * p22;
-                                let mag = (gx.abs() + gy.abs()) / 32.0;
-                                scharr_acc += mag;
-                                if mag > scharr_max {
-                                    scharr_max = mag;
-                                }
-
-                                let imm = (p00 - 2.0 * p01 + p02 - 2.0 * p10 + 4.0 * p11 - 2.0 * p12
-                                    + p20 - 2.0 * p21 + p22)
-                                    .abs();
-                                imm_abs.push(imm);
-                            }
-                        }
-
-                        let avg_scharr = scharr_acc / (14.0 * 14.0);
-                        if avg_scharr > max_edge || scharr_max > max_edge * 4.5 {
-                            local.push((None, avg_scharr));
-                            continue;
-                        }
-
-                        imm_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                        let sigma_imm = (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0;
-
-                        let mut bound_sum = 0.0f32;
-                        let mut inner_sum = 0.0f32;
-                        let mut inner_count = 0.0f32;
-
-                        for y in 0..block_size {
-                            let row = (y_start + y) * width + x_start;
-                            bound_sum += (luma[row + 7] - luma[row + 8]).abs();
-                            for x in 2..6 {
-                                inner_sum += (luma[row + x] - luma[row + x + 1]).abs();
-                                inner_count += 1.0;
-                            }
-                            for x in 10..14 {
-                                inner_sum += (luma[row + x] - luma[row + x + 1]).abs();
-                                inner_count += 1.0;
-                            }
-                        }
+                    for y in 0..block_size {
+                        let dy = (y as f32) - 7.5;
                         for x in 0..block_size {
-                            bound_sum += (luma[(y_start + 7) * width + x_start + x]
-                                - luma[(y_start + 8) * width + x_start + x])
-                                .abs();
-                            for y in 2..6 {
-                                inner_sum += (luma[(y_start + y) * width + x_start + x]
-                                    - luma[(y_start + y + 1) * width + x_start + x])
-                                    .abs();
-                                inner_count += 1.0;
-                            }
-                            for y in 10..14 {
-                                inner_sum += (luma[(y_start + y) * width + x_start + x]
-                                    - luma[(y_start + y + 1) * width + x_start + x])
-                                    .abs();
-                                inner_count += 1.0;
-                            }
+                            let p = luma_view.sample_norm(x_start + x, y_start + y);
+                            blk[y * block_size + x] = p;
+                            let dx = (x as f32) - 7.5;
+                            sum += p;
+                            sq_sum += p * p;
+                            sum_x += dx * p;
+                            sum_y += dy * p;
                         }
-
-                        let blockiness = (bound_sum / 32.0) / (inner_sum / inner_count.max(1.0)).max(0.25);
-
-                        let mut sum = 0.0f32;
-                        let mut sum_x = 0.0f32;
-                        let mut sum_y = 0.0f32;
-
-                        for y in 0..block_size {
-                            let dy = (y as f32) - 7.5;
-                            let row = (y_start + y) * width + x_start;
-                            for x in 0..block_size {
-                                let p = luma[row + x];
-                                let dx = (x as f32) - 7.5;
-                                sum += p;
-                                sum_x += dx * p;
-                                sum_y += dy * p;
-                            }
-                        }
-
-                        let mean = sum / 256.0;
-                        let slope_x = sum_x / 5440.0;
-                        let slope_y = sum_y / 5440.0;
-
-                        let mut detrended = [0.0f32; 256];
-                        let mut abs_detrended = Vec::with_capacity(256);
-                        let mut sq_diff = 0.0f32;
-
-                        for y in 0..block_size {
-                            let dy = (y as f32) - 7.5;
-                            let row = (y_start + y) * width + x_start;
-                            for x in 0..block_size {
-                                let dx = (x as f32) - 7.5;
-                                let r = luma[row + x] - (mean + slope_x * dx + slope_y * dy);
-                                detrended[y * block_size + x] = r;
-                                abs_detrended.push(r.abs());
-                                sq_diff += r * r;
-                            }
-                        }
-
-                        abs_detrended.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                        let sigma_detrend = abs_detrended[128] * 1.4826;
-
-                        let mut sigma_eff = sigma_detrend;
-                        if let (Some(prev), Some(mf)) = (prev_luma.filter(|_| !is_duplicate_pair), motion) {
-                            let mv_idx = by * mf.cols + bx;
-                            if mv_idx < mf.vectors.len() {
-                                let mv = mf.vectors[mv_idx];
-                                if mv.confidence > 0.65 {
-                                    let mut temp_abs = Vec::with_capacity(256);
-                                    for y in 0..block_size {
-                                        let cy = y_start + y;
-                                        let row = cy * width + x_start;
-                                        for x in 0..block_size {
-                                            let cx = x_start + x;
-                                            let pred = sample_bilinear(
-                                                prev,
-                                                width,
-                                                height,
-                                                (cx as f32) + mv.dx,
-                                                (cy as f32) + mv.dy,
-                                            );
-                                            temp_abs.push((luma[row + x] - pred).abs());
-                                        }
-                                    }
-                                    temp_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-                                    let sigma_temp = (temp_abs[128] * 1.4826) / std::f32::consts::SQRT_2;
-                                    sigma_eff = sigma_detrend.min(sigma_temp * 1.15);
-                                }
-                            }
-                        }
-
-                        // Apply Invariant VI HDR transfer curve sensitivity weighting
-                        let hdr_w = hdr_perceptual_scale(mean, self.transfer);
-                        sigma_eff *= hdr_w;
-
-                        let mut autocorr_acc = 0.0f32;
-                        for y in 0..block_size {
-                            for x in 0..block_size {
-                                let r = detrended[y * block_size + x];
-                                if x + 1 < block_size {
-                                    autocorr_acc += r * detrended[y * block_size + x + 1];
-                                }
-                                if y + 1 < block_size {
-                                    autocorr_acc += r * detrended[(y + 1) * block_size + x];
-                                }
-                            }
-                        }
-
-                        let rho = if sq_diff > 1.0 {
-                            (autocorr_acc / (2.0 * sq_diff)).clamp(-0.5, 0.99)
-                        } else {
-                            0.0
-                        };
-
-                        let nearest_bin = BIN_CENTERS
-                            .iter()
-                            .min_by_key(|&&c| ((c as f32) - mean).abs() as i32)
-                            .copied()
-                            .unwrap_or(128);
-
-                        local.push((
-                            Some(BlockSample {
-                                bin_center: nearest_bin,
-                                sigma_eff,
-                                sigma_imm: sigma_imm * hdr_w,
-                                blockiness,
-                                rho,
-                                detrended,
-                            }),
-                            avg_scharr,
-                        ));
                     }
-                    local
-                })
-                .collect();
 
-            let mut samples = Vec::new();
-            let mut textures = Vec::new();
-            for (opt_s, scharr) in raw {
-                textures.push(scharr);
-                if let Some(s) = opt_s {
-                    samples.push(s);
+                    let mean = sum / 256.0;
+                    row_luma_acc += mean;
+                    let raw_var = ((sq_sum / 256.0) - mean * mean).max(0.0);
+
+                    // Screen-content sub-block features: exact zero variance, unique colors, orthogonal jumps
+                    let mut unique_bits = [0u64; 4]; // 256-bit color bitset
+                    let mut ortho_jumps = 0usize;
+                    let mut diag_jumps = 0usize;
+                    for y in 0..16 {
+                        for x in 0..16 {
+                            let c = blk[y * 16 + x];
+                            let q = (c.round().clamp(0.0, 255.0) as usize).min(255);
+                            unique_bits[q >> 6] |= 1u64 << (q & 63);
+                            if x + 1 < 16 && y + 1 < 16 {
+                                let dh = (c - blk[y * 16 + x + 1]).abs();
+                                let dv = (c - blk[(y + 1) * 16 + x]).abs();
+                                let dd = (c - blk[(y + 1) * 16 + x + 1]).abs();
+                                if (dh > 12.0 && dv < 1.0) || (dv > 12.0 && dh < 1.0) {
+                                    ortho_jumps += 1;
+                                } else if dd > 12.0 && dh > 6.0 && dv > 6.0 {
+                                    diag_jumps += 1;
+                                }
+                            }
+                        }
+                    }
+                    let uniq_cnt: u32 = unique_bits.iter().map(|w| w.count_ones()).sum();
+                    let is_screen_blk = raw_var < 0.01
+                        || (uniq_cnt <= 10 && ortho_jumps >= diag_jumps * 2 + 2);
+
+                    // Daala 8-angle CDEF check
+                    let mut max_cdef_dir_var = 0.0f32;
+                    for qy in 0..2 {
+                        for qx in 0..2 {
+                            let off = (qy * 8) * 16 + (qx * 8);
+                            let d = cdef_find_dir_8x8(&blk[off..], 16);
+                            if d.dir_var > max_cdef_dir_var {
+                                max_cdef_dir_var = d.dir_var;
+                            }
+                        }
+                    }
+
+                    // 8x8 DCT blockiness index (always computed on dense blocks for FramePriors)
+                    let mut bound_sum = 0.0f32;
+                    let mut inner_sum = 0.0f32;
+                    let mut inner_count = 0.0f32;
+                    for y in 0..block_size {
+                        let row = y * 16;
+                        bound_sum += (blk[row + 7] - blk[row + 8]).abs();
+                        for x in 2..6 {
+                            inner_sum += (blk[row + x] - blk[row + x + 1]).abs();
+                            inner_count += 1.0;
+                        }
+                        for x in 10..14 {
+                            inner_sum += (blk[row + x] - blk[row + x + 1]).abs();
+                            inner_count += 1.0;
+                        }
+                    }
+                    for x in 0..block_size {
+                        bound_sum += (blk[7 * 16 + x] - blk[8 * 16 + x]).abs();
+                        for y in 2..6 {
+                            inner_sum += (blk[y * 16 + x] - blk[(y + 1) * 16 + x]).abs();
+                            inner_count += 1.0;
+                        }
+                        for y in 10..14 {
+                            inner_sum += (blk[y * 16 + x] - blk[(y + 1) * 16 + x]).abs();
+                            inner_count += 1.0;
+                        }
+                    }
+                    let blockiness = (bound_sum / 32.0) / (inner_sum / inner_count.max(1.0)).max(0.25);
+
+                    let mut scharr_acc = 0.0f32;
+                    let mut scharr_max = 0.0f32;
+                    let mut imm_abs = Vec::with_capacity(14 * 14);
+
+                    for y in 1..block_size - 1 {
+                        let r0 = (y - 1) * 16;
+                        let r1 = y * 16;
+                        let r2 = (y + 1) * 16;
+                        for x in 1..block_size - 1 {
+                            let p00 = blk[r0 + x - 1];
+                            let p01 = blk[r0 + x];
+                            let p02 = blk[r0 + x + 1];
+                            let p10 = blk[r1 + x - 1];
+                            let p11 = blk[r1 + x];
+                            let p12 = blk[r1 + x + 1];
+                            let p20 = blk[r2 + x - 1];
+                            let p21 = blk[r2 + x];
+                            let p22 = blk[r2 + x + 1];
+
+                            let gx = -3.0 * p00 + 3.0 * p02 - 10.0 * p10 + 10.0 * p12 - 3.0 * p20 + 3.0 * p22;
+                            let gy = -3.0 * p00 - 10.0 * p01 - 3.0 * p02 + 3.0 * p20 + 10.0 * p21 + 3.0 * p22;
+                            let mag = (gx.abs() + gy.abs()) / 32.0;
+                            scharr_acc += mag;
+                            if mag > scharr_max {
+                                scharr_max = mag;
+                            }
+
+                            let imm = (p00 - 2.0 * p01 + p02 - 2.0 * p10 + 4.0 * p11 - 2.0 * p12
+                                + p20 - 2.0 * p21 + p22)
+                                .abs();
+                            imm_abs.push(imm);
+                        }
+                    }
+
+                    let avg_scharr = scharr_acc / (14.0 * 14.0);
+                    row_meta.push((bx, blockiness, avg_scharr, is_screen_blk));
+
+                    if max_cdef_dir_var > cdef_dir_thresh * 4.5
+                        || avg_scharr > max_edge
+                        || scharr_max > max_edge * 4.5
+                    {
+                        continue;
+                    }
+
+                    imm_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                    let sigma_imm = (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0;
+
+                    let slope_x = sum_x / 5440.0;
+                    let slope_y = sum_y / 5440.0;
+
+                    let mut detrended = [0.0f32; 256];
+                    let mut abs_detrended = Vec::with_capacity(256);
+                    let mut sq_diff = 0.0f32;
+
+                    for y in 0..block_size {
+                        let dy = (y as f32) - 7.5;
+                        for x in 0..block_size {
+                            let dx = (x as f32) - 7.5;
+                            let r = blk[y * 16 + x] - (mean + slope_x * dx + slope_y * dy);
+                            detrended[y * 16 + x] = r;
+                            abs_detrended.push(r.abs());
+                            sq_diff += r * r;
+                        }
+                    }
+
+                    abs_detrended.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                    let sigma_detrend = abs_detrended[128] * 1.4826;
+
+                    let mut sigma_eff = sigma_detrend;
+                    if let (Some(prev), Some(mf)) = (prev_luma.filter(|_| !is_duplicate_pair), motion) {
+                        let mv_idx = by * mf.cols + bx;
+                        if mv_idx < mf.vectors.len() {
+                            let mv = mf.vectors[mv_idx];
+                            if mv.confidence > 0.65 {
+                                let mut temp_abs = Vec::with_capacity(256);
+                                for y in 0..block_size {
+                                    let cy = y_start + y;
+                                    for x in 0..block_size {
+                                        let cx = x_start + x;
+                                        let pred = sample_bilinear(
+                                            prev,
+                                            width,
+                                            height,
+                                            (cx as f32) + mv.dx,
+                                            (cy as f32) + mv.dy,
+                                        );
+                                        temp_abs.push((blk[y * 16 + x] - pred).abs());
+                                    }
+                                }
+                                temp_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                                let sigma_temp = (temp_abs[128] * 1.4826) / std::f32::consts::SQRT_2;
+                                sigma_eff = sigma_detrend.min(sigma_temp * 1.15);
+                            }
+                        }
+                    }
+
+                    let hdr_w = hdr_perceptual_scale(mean, self.transfer);
+                    sigma_eff *= hdr_w;
+
+                    let mut autocorr_acc = 0.0f32;
+                    for y in 0..block_size {
+                        for x in 0..block_size {
+                            let r = detrended[y * 16 + x];
+                            if x + 1 < block_size {
+                                autocorr_acc += r * detrended[y * 16 + x + 1];
+                            }
+                            if y + 1 < block_size {
+                                autocorr_acc += r * detrended[(y + 1) * 16 + x];
+                            }
+                        }
+                    }
+
+                    let rho = if sq_diff > 1.0 {
+                        (autocorr_acc / (2.0 * sq_diff)).clamp(-0.5, 0.99)
+                    } else {
+                        0.0
+                    };
+
+                    let nearest_bin = BIN_CENTERS
+                        .iter()
+                        .min_by_key(|&&c| ((c as f32) - mean).abs() as i32)
+                        .copied()
+                        .unwrap_or(128);
+
+                    row_samples.push((
+                        bx,
+                        BlockSample {
+                            bin_center: nearest_bin,
+                            sigma_eff,
+                            sigma_imm: sigma_imm * hdr_w,
+                            blockiness,
+                            rho,
+                            detrended,
+                        },
+                    ));
                 }
-            }
-            (samples, textures)
-        };
 
-        let texture_complexity = if !block_results.1.is_empty() {
-            block_results.1.iter().sum::<f32>() / (block_results.1.len() as f32)
+                (row_samples, row_meta, row_luma_acc)
+            })
+            .collect();
+
+        let mut block_samples = Vec::new();
+        let mut blockiness_map_16x16 = vec![1.0f32; blocks_x * blocks_y];
+        let mut textures = Vec::new();
+        let mut screen_hits = 0usize;
+        let mut meta_total = 0usize;
+        let mut luma_sum = 0.0f32;
+
+        for (by, (rs, rm, r_luma)) in row_stats.into_iter().enumerate() {
+            luma_sum += r_luma;
+            for (bx, blk_b, scharr, is_scr) in rm {
+                blockiness_map_16x16[by * blocks_x + bx] = blk_b;
+                if !self.dense_mode && bx + 1 < blocks_x {
+                    blockiness_map_16x16[by * blocks_x + bx + 1] = blk_b;
+                }
+                textures.push(scharr);
+                if is_scr {
+                    screen_hits += 1;
+                }
+                meta_total += 1;
+            }
+            for (_, s) in rs {
+                block_samples.push(s);
+            }
+        }
+
+        let frame_mean_luma = luma_sum / (meta_total.max(1) as f32);
+        let screen_score = (screen_hits as f32) / (meta_total.max(1) as f32);
+        let texture_complexity = if !textures.is_empty() {
+            textures.iter().sum::<f32>() / (textures.len() as f32)
         } else {
             1.0
         };
@@ -327,7 +398,7 @@ impl MutagenEngine {
         let mut all_unwanted = Vec::new();
         let mut ar_valid_blocks: Vec<&[f32; 256]> = Vec::new();
 
-        for s in &block_results.0 {
+        for s in &block_samples {
             all_blockiness.push(s.blockiness);
             let hf_ratio = s.sigma_imm / s.sigma_eff.max(0.05);
             let is_blocky = s.blockiness > 1.75;
@@ -458,12 +529,14 @@ impl MutagenEngine {
             default_70mm_ar_coeffs(lag)
         };
 
-        // Measure genuine chroma sensor noise on U/V planes if available
-        let (chroma_sigma, profile_cb, profile_cr, chroma_scaling_from_luma) =
+        // Measure genuine chroma noise and solve chroma AR coefficients when active
+        let ar_len_y = 2 * (lag as usize) * ((lag as usize) + 1);
+        let ar_len_c = ar_len_y + 1;
+        let (chroma_sigma, profile_cb, profile_cr, ar_coeffs_cb, ar_coeffs_cr, chroma_scaling_from_luma) =
             if let Some(yuv) = yuv_opt {
                 if yuv.subsampling != ChromaSubsampling::Gray && yuv.chroma_width >= 16 && yuv.chroma_height >= 16 {
-                    let sig_u = estimate_chroma_plane_mad(&yuv.u, yuv.chroma_width, yuv.chroma_height);
-                    let sig_v = estimate_chroma_plane_mad(&yuv.v, yuv.chroma_width, yuv.chroma_height);
+                    let (sig_u, ar_u) = analyze_chroma_plane(&yuv.u, yuv.chroma_width, yuv.chroma_height, lag);
+                    let (sig_v, ar_v) = analyze_chroma_plane(&yuv.v, yuv.chroma_width, yuv.chroma_height, lag);
                     let avg_c = (sig_u + sig_v) * 0.5;
                     let emit_chroma = match self.grain_chroma {
                         GrainChromaMode::On => true,
@@ -477,21 +550,25 @@ impl MutagenEngine {
                             avg_c,
                             vec![(16, 1), (64, cb_val), (128, cb_val), (192, cb_val), (240, 1)],
                             vec![(16, 1), (64, cr_val), (128, cr_val), (192, cr_val), (240, 1)],
+                            ar_u,
+                            ar_v,
                             false,
                         )
                     } else {
-                        (avg_c, vec![], vec![], true)
+                        (avg_c, vec![], vec![], vec![0; ar_len_c], vec![0; ar_len_c], true)
                     }
                 } else {
-                    (0.0, vec![], vec![], true)
+                    (0.0, vec![], vec![], vec![0; ar_len_c], vec![0; ar_len_c], true)
                 }
             } else {
-                (0.0, vec![], vec![], true)
+                (0.0, vec![], vec![], vec![0; ar_len_c], vec![0; ar_len_c], true)
             };
 
         GrainProfile {
             lag,
             ar_coeffs_y,
+            ar_coeffs_cb,
+            ar_coeffs_cr,
             profile_sy,
             profile_cb,
             profile_cr,
@@ -500,45 +577,99 @@ impl MutagenEngine {
             chroma_sigma,
             unwanted_noise_sigma,
             blockiness: avg_blockiness,
+            blockiness_map_16x16,
+            block_cols_16: blocks_x,
+            block_rows_16: blocks_y,
             mean_luma: frame_mean_luma,
             texture_complexity,
             hf_ratio: avg_hf_ratio,
+            screen_score,
         }
     }
 }
 
-fn estimate_chroma_plane_mad(plane: &[f32], width: usize, height: usize) -> f32 {
-    if width < 8 || height < 8 {
-        return 0.0;
-    }
-    let mut imm_abs = Vec::with_capacity((width / 4) * (height / 4));
-    for y in (1..height - 1).step_by(4) {
-        for x in (1..width - 1).step_by(4) {
-            let p00 = plane[(y - 1) * width + x - 1];
-            let p01 = plane[(y - 1) * width + x];
-            let p02 = plane[(y - 1) * width + x + 1];
-            let p10 = plane[y * width + x - 1];
-            let p11 = plane[y * width + x];
-            let p12 = plane[y * width + x + 1];
-            let p20 = plane[(y + 1) * width + x - 1];
-            let p21 = plane[(y + 1) * width + x];
-            let p22 = plane[(y + 1) * width + x + 1];
+fn analyze_chroma_plane(plane: &[f32], width: usize, height: usize, lag: u8) -> (f32, Vec<i32>) {
+    let ar_len_y = 2 * (lag as usize) * ((lag as usize) + 1);
+    let ar_len_c = ar_len_y + 1;
 
-            let imm = (p00 - 2.0 * p01 + p02 - 2.0 * p10 + 4.0 * p11 - 2.0 * p12
-                + p20 - 2.0 * p21 + p22)
-                .abs();
-            imm_abs.push(imm);
+    if width < 16 || height < 16 {
+        return (0.0, vec![0; ar_len_c]);
+    }
+
+    let bx_count = width / 16;
+    let by_count = height / 16;
+    let mut imm_abs = Vec::new();
+    let mut flat_blocks: Vec<[f32; 256]> = Vec::new();
+
+    for by in 0..by_count {
+        for bx in 0..bx_count {
+            let x0 = bx * 16;
+            let y0 = by * 16;
+            let mut sum = 0.0f32;
+            let mut edge_acc = 0.0f32;
+            let mut det = [0.0f32; 256];
+
+            for y in 0..16 {
+                let row = (y0 + y) * width + x0;
+                for x in 0..16 {
+                    let p = plane[row + x];
+                    sum += p;
+                    det[y * 16 + x] = p;
+                    if x > 0 && x < 15 && y > 0 && y < 15 {
+                        let imm = (plane[row + x - width - 1]
+                            - 2.0 * plane[row + x - width]
+                            + plane[row + x - width + 1]
+                            - 2.0 * plane[row + x - 1]
+                            + 4.0 * p
+                            - 2.0 * plane[row + x + 1]
+                            + plane[row + x + width - 1]
+                            - 2.0 * plane[row + x + width]
+                            + plane[row + x + width + 1])
+                            .abs();
+                        imm_abs.push(imm);
+                        edge_acc += (p - plane[row + x + 1]).abs() + (p - plane[row + x + width]).abs();
+                    }
+                }
+            }
+
+            if edge_acc / 196.0 < 2.2 {
+                let mean = sum / 256.0;
+                for v in &mut det {
+                    *v -= mean;
+                }
+                flat_blocks.push(det);
+            }
         }
     }
-    if imm_abs.is_empty() {
-        return 0.0;
-    }
-    imm_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0
+
+    let sigma = if !imm_abs.is_empty() {
+        imm_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        (imm_abs[imm_abs.len() / 2] * 1.4826) / 6.0
+    } else {
+        0.0
+    };
+
+    let mut coeffs = if lag == 0 {
+        vec![0]
+    } else if sigma >= 0.75 && flat_blocks.len() >= 12 {
+        let refs: Vec<&[f32; 256]> = flat_blocks.iter().collect();
+        let mut c = solve_ar_yule_walker(&refs, lag);
+        c.push(0); // Independent chroma-from-luma tap = 0
+        c
+    } else {
+        // Gentle isotropic lag-1 weights embedded in causal layout
+        let mut c = vec![0i32; ar_len_c];
+        let base = default_70mm_ar_coeffs(lag);
+        for (i, &v) in base.iter().enumerate() {
+            c[i] = v / 2;
+        }
+        c
+    };
+
+    coeffs.resize(ar_len_c, 0);
+    (sigma, coeffs)
 }
 
-/// Returns strictly symmetric, 90-degree isotropic 70mm celluloid AR filter coefficients
-/// aligned to AV1's exact causal neighborhood (5-5-2 for lag=2, 7-7-7-3 for lag=3).
 pub fn default_70mm_ar_coeffs(lag: u8) -> Vec<i32> {
     match lag {
         3 => vec![
@@ -560,8 +691,6 @@ pub fn default_70mm_ar_coeffs(lag: u8) -> Vec<i32> {
     }
 }
 
-/// Classical 1927 Yule-Walker Toeplitz normal equation solver (Cholesky factorization)
-/// with 8-fold dihedral (D4) isotropy enforcement to eliminate directional diagonal banding.
 pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
     let l = lag as isize;
     let mut offsets: Vec<(isize, isize)> = Vec::new();
@@ -616,7 +745,6 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
         }
     };
 
-    // Enforce 8-fold dihedral symmetry so recursive causal filtering never develops diagonal stripes
     let gamma = |dx: isize, dy: isize| -> f64 {
         0.25 * (raw_gamma(dx, dy) + raw_gamma(-dx, dy) + raw_gamma(dy, dx) + raw_gamma(-dy, dx))
     };
@@ -671,7 +799,6 @@ pub fn solve_ar_yule_walker(blocks: &[&[f32; 256]], lag: u8) -> Vec<i32> {
         a[i] = sum / chol[i * n + i];
     }
 
-    // Strict L1 stability cap (<= 0.65) prevents resonant feedback lines in 6-bit AV1 synthesis
     let l1_norm: f64 = a.iter().map(|v| v.abs()).sum();
     let damp = if l1_norm > 0.65 { 0.65 / l1_norm } else { 1.0 };
 
@@ -684,6 +811,31 @@ pub fn fallback_analyze_frame(luma: &[f32], width: usize, height: usize) -> Grai
     let block_size = 16;
     let blocks_x = width / block_size;
     let blocks_y = height / block_size;
+    if blocks_x == 0 || blocks_y == 0 {
+        let total_pixels = (width * height).max(1) as f32;
+        let frame_mean_luma = luma.iter().sum::<f32>() / total_pixels;
+        return GrainProfile {
+            lag: 2,
+            ar_coeffs_y: default_70mm_ar_coeffs(2),
+            ar_coeffs_cb: vec![0; 13],
+            ar_coeffs_cr: vec![0; 13],
+            profile_sy: BIN_CENTERS.iter().map(|&c| (c, 1)).collect(),
+            profile_cb: vec![],
+            profile_cr: vec![],
+            chroma_scaling_from_luma: true,
+            avg_sigma: 0.0,
+            chroma_sigma: 0.0,
+            unwanted_noise_sigma: 0.0,
+            blockiness: 1.0,
+            blockiness_map_16x16: vec![],
+            block_cols_16: 0,
+            block_rows_16: 0,
+            mean_luma: frame_mean_luma,
+            texture_complexity: 1.0,
+            hf_ratio: 0.60,
+            screen_score: 0.0,
+        };
+    }
     let total_pixels = (width * height).max(1) as f32;
     let frame_mean_luma = luma.iter().sum::<f32>() / total_pixels;
 
@@ -721,6 +873,8 @@ pub fn fallback_analyze_frame(luma: &[f32], width: usize, height: usize) -> Grai
     GrainProfile {
         lag: 2,
         ar_coeffs_y: default_70mm_ar_coeffs(2),
+        ar_coeffs_cb: vec![0; 13],
+        ar_coeffs_cr: vec![0; 13],
         profile_sy,
         profile_cb: vec![],
         profile_cr: vec![],
@@ -729,23 +883,31 @@ pub fn fallback_analyze_frame(luma: &[f32], width: usize, height: usize) -> Grai
         chroma_sigma: 0.0,
         unwanted_noise_sigma: avg_sigma * 0.5,
         blockiness: 1.0,
+        blockiness_map_16x16: vec![1.0; blocks_x * blocks_y],
+        block_cols_16: blocks_x,
+        block_rows_16: blocks_y,
         mean_luma: frame_mean_luma,
         texture_complexity: 1.5,
         hf_ratio: 0.60,
+        screen_score: 0.0,
     }
 }
 
+/// Classifies content into Screen, 2D Anime, 3D CGI, or LiveAction using
+/// unique color counts, exact zero-variance blocks, orthogonal UI edges, and pixel run ratios.
 pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> ContentType {
     let block_size = 16;
     let blocks_x = width / block_size;
     let blocks_y = height / block_size;
 
-    let stats: Vec<(usize, usize, usize)> = (0..blocks_y)
+    let stats: Vec<(usize, usize, usize, usize, usize)> = (0..blocks_y)
         .into_par_iter()
         .map(|by| {
             let mut active = 0usize;
             let mut cel_flat = 0usize;
             let mut cgi_smooth = 0usize;
+            let mut zero_var_blocks = 0usize;
+            let mut screen_ui_blocks = 0usize;
 
             for bx in 0..blocks_x {
                 let y_start = by * block_size;
@@ -753,6 +915,9 @@ pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> Content
                 let mut sum = 0.0f32;
                 let mut sq_sum = 0.0f32;
                 let mut identical_pairs = 0usize;
+                let mut unique_bits = [0u64; 4];
+                let mut ortho_jumps = 0usize;
+                let mut diag_jumps = 0usize;
 
                 for y in 0..block_size {
                     let row = (y_start + y) * width + x_start;
@@ -760,19 +925,42 @@ pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> Content
                         let p = luma[row + x];
                         sum += p;
                         sq_sum += p * p;
-                        if x + 1 < block_size && (p - luma[row + x + 1]).abs() < 0.15 {
-                            identical_pairs += 1;
+                        let q = (p.round().clamp(0.0, 255.0) as usize).min(255);
+                        unique_bits[q >> 6] |= 1u64 << (q & 63);
+                        if x + 1 < block_size {
+                            let dh = (p - luma[row + x + 1]).abs();
+                            if dh < 0.15 {
+                                identical_pairs += 1;
+                            }
+                            if y + 1 < block_size {
+                                let dv = (p - luma[row + width + x]).abs();
+                                let dd = (p - luma[row + width + x + 1]).abs();
+                                if (dh > 12.0 && dv < 1.0) || (dv > 12.0 && dh < 1.0) {
+                                    ortho_jumps += 1;
+                                } else if dd > 12.0 && dh > 6.0 && dv > 6.0 {
+                                    diag_jumps += 1;
+                                }
+                            }
                         }
                     }
                 }
 
                 let mean = sum / 256.0;
+                let var = ((sq_sum / 256.0) - (mean * mean)).max(0.0);
+                let uniq_cnt: u32 = unique_bits.iter().map(|w| w.count_ones()).sum();
+
+                if var < 0.01 {
+                    zero_var_blocks += 1;
+                }
+                if uniq_cnt <= 10 && (var < 0.01 || ortho_jumps >= diag_jumps * 2 + 2) {
+                    screen_ui_blocks += 1;
+                }
+
                 if mean <= 24.0 || mean >= 232.0 {
                     continue;
                 }
 
                 active += 1;
-                let var = ((sq_sum / 256.0) - (mean * mean)).max(0.0);
                 let zero_diff_ratio = (identical_pairs as f32) / 240.0;
 
                 if var < 1.6 && zero_diff_ratio > 0.55 {
@@ -781,9 +969,17 @@ pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> Content
                     cgi_smooth += 1;
                 }
             }
-            (active, cel_flat, cgi_smooth)
+            (active, cel_flat, cgi_smooth, zero_var_blocks, screen_ui_blocks)
         })
         .collect();
+
+    let total_blocks = (blocks_x * blocks_y).max(1) as f32;
+    let total_zero: usize = stats.iter().map(|s| s.3).sum();
+    let total_ui: usize = stats.iter().map(|s| s.4).sum();
+
+    if (total_zero as f32) / total_blocks > 0.35 && (total_ui as f32) / total_blocks > 0.50 {
+        return ContentType::Screen;
+    }
 
     let total_active: usize = stats.iter().map(|s| s.0).sum();
     if total_active < 16 {
@@ -898,7 +1094,7 @@ pub fn get_subtle_70mm_profile(
     color_range: ColorRange,
 ) -> (u8, Vec<i32>, Vec<(u8, u8)>) {
     let lag = match ctype {
-        ContentType::TwoD => 2,
+        ContentType::TwoD | ContentType::Screen => 2,
         ContentType::ThreeD => 2,
         ContentType::LiveAction => 3,
     };
@@ -906,6 +1102,7 @@ pub fn get_subtle_70mm_profile(
     let luma_weight = (scene_mean_luma / 128.0).clamp(0.6, 1.4);
 
     let mut raw_sy: Vec<(u8, u8)> = match ctype {
+        ContentType::Screen => vec![(16, 1), (128, 1), (235, 1)],
         ContentType::TwoD => {
             vec![
                 (16, 1),

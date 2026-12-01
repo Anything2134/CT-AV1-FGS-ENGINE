@@ -1,10 +1,44 @@
-use crate::daala::{cdef_find_dir_8x8, CdefDirection8x8};
+use crate::daala::{cdef_find_dir_8x8, hdr_perceptual_scale, CdefDirection8x8};
 use crate::motion::{estimate_motion_field_yuv, sample_bilinear};
 use crate::types::{
     ChromaSubsampling, FramePriors, GrainProfile, MotionField, SourceRepairMode, TransferCurve,
     YuvFrame,
 };
 use rayon::prelude::*;
+
+// 64 precomputed orthogonal integer tap offsets spanning radii 8..20 pixels for multi-radius debanding.
+const DEBAND_OFFSETS: [(isize, isize); 64] = [
+    (8, 1),   (9, 2),   (10, 3),  (11, 4),  (12, 5),  (13, 6),  (14, 7),  (15, 8),
+    (16, 9),  (17, 6),  (18, 4),  (19, 2),  (12, 0),  (14, 2),  (16, 5),  (18, 8),
+    (9, 7),   (10, 8),  (11, 9),  (12, 10), (13, 11), (14, 12), (15, 13), (8, 8),
+    (10, 10), (12, 12), (14, 14), (7, 10),  (6, 12),  (5, 14),  (4, 16),  (3, 18),
+    (2, 15),  (1, 13),  (0, 11),  (8, 4),   (9, 5),   (10, 6),  (11, 7),  (12, 8),
+    (13, 9),  (14, 10), (15, 11), (16, 10), (17, 9),  (18, 6),  (19, 5),  (20, 1),
+    (15, 3),  (16, 1),  (17, 3),  (18, 2),  (11, 13), (10, 15), (9, 17),  (8, 18),
+    (7, 16),  (6, 14),  (5, 12),  (4, 11),  (3, 9),   (2, 10),  (1, 17),  (0, 19),
+];
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn plane_mean_and_std(plane: &[f32]) -> (f32, f32) {
+    let n = plane.len().max(1) as f32;
+    let mut sum = 0.0f32;
+    let mut sq = 0.0f32;
+    for &p in plane {
+        sum += p;
+        sq += p * p;
+    }
+    let mean = sum / n;
+    let std = ((sq / n) - mean * mean).max(0.0).sqrt();
+    (mean, std)
+}
 
 pub fn spatial_impulse_clamp(plane: &[f32], width: usize, height: usize) -> Vec<f32> {
     let mut out = plane.to_vec();
@@ -40,8 +74,6 @@ pub fn spatial_impulse_clamp(plane: &[f32], width: usize, height: usize) -> Vec<
     out
 }
 
-/// Fast 3x3 Gaussian prefilter [1 2 1; 2 4 2; 1 2 1] / 16 so edge & CDEF detection
-/// never mistakes high-frequency noise or camera shake for structural line art.
 fn gaussian_prefilter_3x3(plane: &[f32], width: usize, height: usize) -> Vec<f32> {
     let mut out = plane.to_vec();
     if width < 3 || height < 3 {
@@ -79,6 +111,7 @@ fn compute_detail_protection_mask(
     height: usize,
     detail_protect: f32,
     texture_complexity: f32,
+    transfer: TransferCurve,
 ) -> Vec<f32> {
     let mut mask = vec![0.0f32; width * height];
     if width < 3 || height < 3 || detail_protect <= 0.0 {
@@ -102,6 +135,7 @@ fn compute_detail_protection_mask(
             let p01 = pref_plane[r0 + x];
             let p02 = pref_plane[r0 + x + 1];
             let p10 = pref_plane[r1 + x - 1];
+            let p11 = pref_plane[r1 + x];
             let p12 = pref_plane[r1 + x + 1];
             let p20 = pref_plane[r2 + x - 1];
             let p21 = pref_plane[r2 + x];
@@ -109,7 +143,8 @@ fn compute_detail_protection_mask(
 
             let gx = -3.0 * p00 + 3.0 * p02 - 10.0 * p10 + 10.0 * p12 - 3.0 * p20 + 3.0 * p22;
             let gy = -3.0 * p00 - 10.0 * p01 - 3.0 * p02 + 3.0 * p20 + 10.0 * p21 + 3.0 * p22;
-            let mag = (gx.abs() + gy.abs()) / 32.0;
+            let hdr_w = hdr_perceptual_scale(p11, transfer);
+            let mag = ((gx.abs() + gy.abs()) / 32.0) * hdr_w;
 
             row_out[x] = ((mag - edge_floor) / edge_span).clamp(0.0, 1.0);
         }
@@ -118,9 +153,11 @@ fn compute_detail_protection_mask(
     mask
 }
 
-/// Adaptive bilateral + selective 8x8 deblocker:
-/// - Fast 3x3 on temporally stable pixels (tw >= 0.55)
-/// - Seamlessly widens to 5x5 on shaken/occluded pixels (tw < 0.55) so camera shake never leaves noisy patches.
+/// Adaptive directional bilateral + selective 8x8 deblocker:
+/// - Skips blurring when grain_retain == 100% and source has negligible unwanted noise
+/// - Attenuates spatial smoothing proportionally when MCTF aligned fine microtexture (`tw >= 1.5`)
+/// - Widens to 5x5 on shaken/occluded pixels (`tw < 0.55`) to prevent noisy blotches
+#[allow(clippy::too_many_arguments)]
 fn adaptive_bilateral_deblock(
     plane: &[f32],
     temp_weights: &[f32],
@@ -133,6 +170,7 @@ fn adaptive_bilateral_deblock(
     profile: &GrainProfile,
     denoise_strength: f32,
     retain_weight: f32,
+    transfer: TransferCurve,
     source_repair: SourceRepairMode,
 ) -> Vec<f32> {
     let mut out = plane.to_vec();
@@ -140,17 +178,12 @@ fn adaptive_bilateral_deblock(
         return out;
     }
 
-    let eff_sigma = (profile.unwanted_noise_sigma + profile.avg_sigma * (1.0 - retain_weight) * 0.75)
-        .max(0.65);
-    let base_sigma = (eff_sigma * 1.65 * denoise_strength).clamp(0.8, 7.5);
     let enable_deblock = match source_repair {
         SourceRepairMode::Off | SourceRepairMode::Deband => false,
         SourceRepairMode::Deblock | SourceRepairMode::Full => true,
         SourceRepairMode::Auto => profile.blockiness > 1.50,
     };
-    let enable_deband = matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full);
 
-    let inv_2s2 = 1.0 / (2.0 * base_sigma * base_sigma);
     let noise_only_need = ((profile.unwanted_noise_sigma - 0.30).max(0.0) * 1.4
         + if enable_deblock { 0.45 } else { 0.0 })
         .clamp(0.0, 0.85);
@@ -158,6 +191,11 @@ fn adaptive_bilateral_deblock(
     if blend_cap <= 0.01 {
         return out;
     }
+
+    let eff_sigma = (profile.unwanted_noise_sigma + profile.avg_sigma * (1.0 - retain_weight) * 0.75)
+        .max(0.55);
+    let base_sigma = (eff_sigma * 1.60 * denoise_strength).clamp(0.7, 7.5);
+    let base_inv_2s2 = 1.0 / (2.0 * base_sigma * base_sigma);
 
     out.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
         if y < 2 || y >= height - 2 {
@@ -185,12 +223,19 @@ fn adaptive_bilateral_deblock(
                 1.0
             };
 
+            let mctf_preserve = if tw >= 1.5 {
+                (1.5 / tw).clamp(0.25, 1.0)
+            } else {
+                1.0
+            };
+
             let center = plane[row_off + x];
+            let hdr_w = hdr_perceptual_scale(center, transfer).max(0.45);
+            let inv_2s2 = base_inv_2s2 * (hdr_w * hdr_w);
+
             let on_x_bound = enable_deblock && (x % 8 == 0 || x % 8 == 7);
             let local_inv = if on_x_bound || on_y_bound {
                 (inv_2s2 * 0.45) / shake_boost
-            } else if enable_deband && em < 0.15 {
-                (inv_2s2 * 0.65) / shake_boost
             } else {
                 inv_2s2 / shake_boost
             };
@@ -199,7 +244,6 @@ fn adaptive_bilateral_deblock(
             let mut w_sum = 1.0f32;
             let mut acc = center;
 
-            // Widen radius to 5x5 only where camera shake reduced temporal support
             let rad: isize = if low_temp { 2 } else { 1 };
 
             for dy in -rad..=rad {
@@ -230,12 +274,200 @@ fn adaptive_bilateral_deblock(
 
             let filtered = acc / w_sum;
             let edge_damp = (1.0 - em) * (1.0 - dir_coherence) + (1.0 - em * 0.65) * dir_coherence;
-            let alpha = (edge_damp * blend_cap).clamp(0.0, 1.0);
+            let alpha = (edge_damp * blend_cap * mctf_preserve).clamp(0.0, 1.0);
             row_out[x] = center * (1.0 - alpha) + filtered * alpha;
         }
     });
 
     out
+}
+
+/// Multi-radius gradfun/f3kdb-style deterministic debander using 4 orthogonal-rotated taps
+/// at SplitMix64 distances in [8..20] pixels, strictly gated by low gradient thresholds + TPDF dither.
+#[allow(clippy::too_many_arguments)]
+fn multi_radius_deband(
+    plane: &[f32],
+    banding_risk_8x8: &[f32],
+    edge_mask: Option<&[f32]>,
+    b8_cols: usize,
+    b8_rows: usize,
+    width: usize,
+    height: usize,
+    frame_idx: u64,
+    transfer: TransferCurve,
+    source_repair: SourceRepairMode,
+    max_norm: f32,
+    is_chroma: bool,
+) -> Vec<f32> {
+    let force_all = matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full);
+    if !force_all && source_repair != SourceRepairMode::Auto {
+        return plane.to_vec();
+    }
+
+    let any_risk = force_all || banding_risk_8x8.iter().any(|&r| r > 0.35);
+    if !any_risk || width < 8 || height < 8 {
+        return plane.to_vec();
+    }
+
+    let base_thresh = if is_chroma {
+        2.0f32
+    } else if force_all {
+        3.4f32
+    } else {
+        2.5f32
+    };
+    let tpdf_amp = if is_chroma {
+        0.18f32
+    } else if force_all {
+        0.35f32
+    } else {
+        0.18f32 // Conservative TPDF in Auto mode to avoid disturbing clean 10-bit bokeh
+    };
+
+    let mut out = plane.to_vec();
+
+    out.par_chunks_mut(width).enumerate().for_each(|(y, row_out)| {
+        let by = (y / 8).min(b8_rows - 1);
+        let row_off = y * width;
+
+        for x in 0..width {
+            let bx = (x / 8).min(b8_cols - 1);
+            let risk = if banding_risk_8x8.is_empty() {
+                1.0
+            } else {
+                banding_risk_8x8[by * b8_cols + bx]
+            };
+            if !force_all && risk <= 0.35 {
+                continue;
+            }
+
+            let em = edge_mask.map(|m| m[row_off + x]).unwrap_or(0.0);
+            if em > 0.30 {
+                continue;
+            }
+
+            let center = plane[row_off + x];
+            let hdr_w = if is_chroma {
+                1.0
+            } else {
+                hdr_perceptual_scale(center, transfer).max(0.45)
+            };
+            let thresh = base_thresh / hdr_w;
+
+            let h = splitmix64(
+                frame_idx.wrapping_mul(0x517CC1B727220A95)
+                    ^ ((y as u64) << 16)
+                    ^ (x as u64)
+                    ^ if is_chroma { 0xA5A5A5A5 } else { 0 },
+            );
+            let (dx, dy) = DEBAND_OFFSETS[(h & 63) as usize];
+
+            let cx0 = (x as isize + dx).clamp(0, (width - 1) as isize) as usize;
+            let cy0 = (y as isize + dy).clamp(0, (height - 1) as isize) as usize;
+            let cx1 = (x as isize - dx).clamp(0, (width - 1) as isize) as usize;
+            let cy1 = (y as isize - dy).clamp(0, (height - 1) as isize) as usize;
+            let cx2 = (x as isize - dy).clamp(0, (width - 1) as isize) as usize;
+            let cy2 = (y as isize + dx).clamp(0, (height - 1) as isize) as usize;
+            let cx3 = (x as isize + dy).clamp(0, (width - 1) as isize) as usize;
+            let cy3 = (y as isize - dx).clamp(0, (height - 1) as isize) as usize;
+
+            let t0 = plane[cy0 * width + cx0];
+            let t1 = plane[cy1 * width + cx1];
+            let t2 = plane[cy2 * width + cx2];
+            let t3 = plane[cy3 * width + cx3];
+
+            let max_diff = (t0 - center)
+                .abs()
+                .max((t1 - center).abs())
+                .max((t2 - center).abs())
+                .max((t3 - center).abs());
+
+            if max_diff < thresh {
+                let ref_mean = 0.25 * (t0 + t1 + t2 + t3);
+                if (ref_mean - center).abs() < thresh * 0.75 {
+                    let ratio = max_diff / thresh;
+                    let w = (1.0 - ratio * ratio).max(0.0) * (1.0 - em * 2.5).max(0.0);
+                    let act_w = if force_all { w } else { w * risk };
+                    let u1 = ((h >> 16) & 0xFF) as f32 / 255.0;
+                    let u2 = ((h >> 24) & 0xFF) as f32 / 255.0;
+                    let tpdf = (u1 - u2) * tpdf_amp;
+                    row_out[x] = (center + (ref_mean - center) * act_w + tpdf * act_w).clamp(0.0, max_norm);
+                }
+            }
+        }
+    });
+
+    out
+}
+
+fn interpolate_local_noise_var(profile_sy: &[(u8, u8)], mean_luma: f32) -> f32 {
+    if profile_sy.is_empty() {
+        return 0.0;
+    }
+    let sy_val = if mean_luma <= (profile_sy[0].0 as f32) {
+        profile_sy[0].1 as f32
+    } else if mean_luma >= (profile_sy[profile_sy.len() - 1].0 as f32) {
+        profile_sy[profile_sy.len() - 1].1 as f32
+    } else {
+        let mut interp = profile_sy[0].1 as f32;
+        for w in profile_sy.windows(2) {
+            let x0 = w[0].0 as f32;
+            let x1 = w[1].0 as f32;
+            if mean_luma >= x0 && mean_luma <= x1 {
+                let t = (mean_luma - x0) / (x1 - x0).max(1e-3);
+                interp = (w[0].1 as f32) * (1.0 - t) + (w[1].1 as f32) * t;
+                break;
+            }
+        }
+        interp
+    };
+    let sigma_local = sy_val / 2.3;
+    sigma_local * sigma_local
+}
+
+fn compute_banding_risk_8x8(
+    plane: &[f32],
+    width: usize,
+    b8_cols: usize,
+    b8_rows: usize,
+    transfer: TransferCurve,
+    source_repair: SourceRepairMode,
+) -> Vec<f32> {
+    let mut risks = Vec::with_capacity(b8_cols * b8_rows);
+    let explicit_deband = matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full);
+    let (l_min, l_max, var_limit) = match (transfer, explicit_deband) {
+        (TransferCurve::Pq, true) => (14.0f32, 165.0f32, 6.5f32),
+        (TransferCurve::Pq, false) => (14.0f32, 165.0f32, 2.4f32),
+        (TransferCurve::Hlg, true) => (14.0f32, 160.0f32, 5.5f32),
+        (TransferCurve::Hlg, false) => (14.0f32, 160.0f32, 2.0f32),
+        (_, true) => (16.0f32, 140.0f32, 4.5f32),
+        (_, false) => (16.0f32, 140.0f32, 1.65f32),
+    };
+
+    for by in 0..b8_rows {
+        for bx in 0..b8_cols {
+            let off = (by * 8) * width + (bx * 8);
+            let mut sum = 0.0f32;
+            let mut sq = 0.0f32;
+            for r in 0..8 {
+                let row = off + r * width;
+                for c in 0..8 {
+                    let p = plane[row + c];
+                    sum += p;
+                    sq += p * p;
+                }
+            }
+            let mean = sum / 64.0;
+            let var = ((sq / 64.0) - mean * mean).max(0.0);
+            let risk = if var < var_limit && mean > l_min && mean < l_max {
+                (1.0 - var / var_limit).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            risks.push(risk);
+        }
+    }
+    risks
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,10 +480,11 @@ pub fn denoise_and_degrain_frame(
     denoise_strength: f32,
     detail_protect: f32,
     spatial_clamp: bool,
-    _transfer: TransferCurve,
+    transfer: TransferCurve,
     source_repair: SourceRepairMode,
     is_duplicate_frame: bool,
     fade_dc_offset: f32,
+    fade_gain: f32,
     mctf_radius: u8,
 ) -> (YuvFrame, FramePriors) {
     let curr = neighbors[2].expect("Center frame t must exist");
@@ -262,6 +495,10 @@ pub fn denoise_and_degrain_frame(
     let b8_rows = (h / 8).max(1);
     let num_b8 = b8_cols * b8_rows;
 
+    // Exact normalized ceiling for 8..16-bit full range (e.g. 255.75 in 10-bit)
+    let max_norm = (((1u32 << curr.bit_depth.min(16)) - 1) as f32)
+        / ((1u32 << curr.bit_depth.saturating_sub(8)) as f32);
+
     let y_spatial = if spatial_clamp && denoise_strength > 0.0 {
         spatial_impulse_clamp(&curr.y, w, h)
     } else {
@@ -271,8 +508,40 @@ pub fn denoise_and_degrain_frame(
     let retain_weight = (grain_retain_pct / 100.0).clamp(0.0, 1.0);
 
     if denoise_strength <= 0.001 {
+        let banding_risk = compute_banding_risk_8x8(&y_spatial, w, b8_cols, b8_rows, transfer, source_repair);
+        let explicit_deband = matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full);
+        let y_out = if explicit_deband {
+            multi_radius_deband(
+                &y_spatial,
+                &banding_risk,
+                None,
+                b8_cols,
+                b8_rows,
+                w,
+                h,
+                frame_idx,
+                transfer,
+                source_repair,
+                max_norm,
+                false,
+            )
+        } else {
+            y_spatial
+        };
+
+        let (u_out, v_out) = if explicit_deband && curr.subsampling != ChromaSubsampling::Gray && curr.chroma_width >= 8 && curr.chroma_height >= 8 {
+            let cb_cols = (curr.chroma_width / 8).max(1);
+            let cb_rows = (curr.chroma_height / 8).max(1);
+            (
+                multi_radius_deband(&curr.u, &[], None, cb_cols, cb_rows, curr.chroma_width, curr.chroma_height, frame_idx, transfer, source_repair, max_norm, true),
+                multi_radius_deband(&curr.v, &[], None, cb_cols, cb_rows, curr.chroma_width, curr.chroma_height, frame_idx, transfer, source_repair, max_norm, true),
+            )
+        } else {
+            (curr.u.clone(), curr.v.clone())
+        };
+
         let priors = build_frame_priors(
-            &y_spatial,
+            &y_out,
             w,
             b8_cols,
             b8_rows,
@@ -280,9 +549,11 @@ pub fn denoise_and_degrain_frame(
             frame_idx,
             profile,
             vec![0.0; num_b8],
+            banding_risk,
             retain_weight,
             is_duplicate_frame,
             fade_dc_offset,
+            fade_gain,
         );
         let out_frame = YuvFrame {
             width: w,
@@ -291,14 +562,13 @@ pub fn denoise_and_degrain_frame(
             chroma_height: curr.chroma_height,
             bit_depth: curr.bit_depth,
             subsampling: curr.subsampling,
-            y: y_spatial,
-            u: curr.u.clone(),
-            v: curr.v.clone(),
+            y: y_out,
+            u: u_out,
+            v: v_out,
         };
         return (out_frame, priors);
     }
 
-    // Prefilter before computing edge mask & CDEF orientations so noise/shake never mimics edges
     let pref = gaussian_prefilter_3x3(&y_spatial, w, h);
 
     let cdef_dirs: Vec<CdefDirection8x8> = (0..b8_rows)
@@ -320,6 +590,7 @@ pub fn denoise_and_degrain_frame(
             h,
             detail_protect,
             profile.texture_complexity,
+            transfer,
         ))
     } else {
         None
@@ -339,7 +610,6 @@ pub fn denoise_and_degrain_frame(
     };
 
     let strength = denoise_strength.clamp(0.05, 3.0);
-    // Guarantee safe noise floor even if Scene Frame 0 was dark/clean
     let floor_unwanted = profile.unwanted_noise_sigma.max(0.55);
     let floor_total = (profile.unwanted_noise_sigma + profile.avg_sigma).max(1.25);
 
@@ -351,18 +621,18 @@ pub fn denoise_and_degrain_frame(
     let inv_2h_total = 1.0 / (2.0 * h_total * h_total);
     let inv_2patch = 1.0 / (2.0 * (h_total * 2.5) * (h_total * 2.5));
 
-    let curr_mean: f32 = curr.y.iter().sum::<f32>() / (curr.y.len().max(1) as f32);
-    let neighbor_means: Vec<f32> = neighbor_slots
+    let (curr_mean, curr_std) = plane_mean_and_std(&curr.y);
+    let neighbor_stats: Vec<(f32, f32)> = neighbor_slots
         .iter()
         .map(|&slot| {
             neighbors[slot]
-                .map(|rf| rf.y.iter().sum::<f32>() / (rf.y.len().max(1) as f32))
-                .unwrap_or(curr_mean)
+                .map(|rf| plane_mean_and_std(&rf.y))
+                .unwrap_or((curr_mean, curr_std))
         })
         .collect();
 
     let mut y_mctf = vec![0.0f32; w * h];
-    let mut temp_weights = vec![0.0f32; w * h];
+    let mut temp_weights = vec![if is_duplicate_frame { 1.0f32 } else { 0.0f32 }; w * h];
 
     if !is_duplicate_frame {
         y_mctf
@@ -391,21 +661,29 @@ pub fn denoise_and_degrain_frame(
                                 if mv.confidence > 0.08 {
                                     let fx = (x as f32) + mv.dx;
                                     let fy = (y as f32) + mv.dy;
-                                    // Correct fade shift strictly against current frame mean (never stale scene frame 0 mean)
-                                    let dc_delta = curr_mean - neighbor_means[mi];
-                                    let fade_shift = if fade_dc_offset.abs() > 0.75 && dc_delta.abs() < 12.0 {
-                                        dc_delta
+                                    let (n_mean, n_std) = neighbor_stats[mi];
+                                    let dc_delta = curr_mean - n_mean;
+                                    let apply_fade = fade_dc_offset.abs() > 0.75 && dc_delta.abs() < 18.0;
+                                    // Per-neighbor bidirectional fade gain: exact for both past (t-2,t-1) and future (t+1,t+2)
+                                    let eff_gain = if apply_fade && n_std > 2.5 && curr_std > 2.5 {
+                                        (curr_std / n_std).clamp(0.65, 1.55)
                                     } else {
-                                        0.0
+                                        1.0
                                     };
-                                    let sample = (sample_bilinear(&ref_frame.y, w, h, fx, fy) + fade_shift)
-                                        .clamp(0.0, 255.0);
+
+                                    let map_fade = |s: f32| -> f32 {
+                                        if apply_fade {
+                                            (curr_mean + (s - n_mean) * eff_gain).clamp(0.0, max_norm)
+                                        } else {
+                                            s
+                                        }
+                                    };
+
+                                    let sample = map_fade(sample_bilinear(&ref_frame.y, w, h, fx, fy));
 
                                     let patch_guard = if x > 0 && x + 1 < w {
-                                        let sl = (sample_bilinear(&ref_frame.y, w, h, fx - 1.0, fy) + fade_shift)
-                                            .clamp(0.0, 255.0);
-                                        let sr = (sample_bilinear(&ref_frame.y, w, h, fx + 1.0, fy) + fade_shift)
-                                            .clamp(0.0, 255.0);
+                                        let sl = map_fade(sample_bilinear(&ref_frame.y, w, h, fx - 1.0, fy));
+                                        let sr = map_fade(sample_bilinear(&ref_frame.y, w, h, fx + 1.0, fy));
                                         ((sl - y_spatial[row_off + x - 1]).abs()
                                             + (sr - y_spatial[row_off + x + 1]).abs())
                                             * 0.5
@@ -448,9 +726,7 @@ pub fn denoise_and_degrain_frame(
         y_mctf.copy_from_slice(&y_spatial);
     }
 
-    // Smooth adaptive spatial pass (3x3 normal, 5x5 where camera shake lowered temporal weight)
-    // Eliminates blotches without re-injecting raw noise via a raw-vs-clean variance brake.
-    let y_final = adaptive_bilateral_deblock(
+    let y_bilateral = adaptive_bilateral_deblock(
         &y_mctf,
         &temp_weights,
         edge_mask.as_deref(),
@@ -462,16 +738,47 @@ pub fn denoise_and_degrain_frame(
         profile,
         strength,
         retain_weight,
+        transfer,
         source_repair,
     );
 
+    let banding_risk_8x8 = compute_banding_risk_8x8(&y_bilateral, w, b8_cols, b8_rows, transfer, source_repair);
+
+    let y_final = multi_radius_deband(
+        &y_bilateral,
+        &banding_risk_8x8,
+        edge_mask.as_deref(),
+        b8_cols,
+        b8_rows,
+        w,
+        h,
+        frame_idx,
+        transfer,
+        source_repair,
+        max_norm,
+        false,
+    );
+
+    // Average all 64 edge_mask pixels per 8x8 block instead of single center pixel
     let denoise_alpha_8x8: Vec<f32> = (0..num_b8)
         .map(|i| {
             let bx = i % b8_cols;
             let by = i / b8_cols;
-            let px = (by * 8 + 4).min(h - 1) * w + (bx * 8 + 4).min(w - 1);
-            let em = edge_mask.as_ref().map(|m| m[px]).unwrap_or(0.0);
-            ((1.0 - em) * (1.0 - retain_weight * 0.5) * strength.min(1.0)).clamp(0.0, 1.0)
+            let em_mean = if let Some(ref mask) = edge_mask {
+                let mut acc = 0.0f32;
+                let y0 = by * 8;
+                let x0 = bx * 8;
+                for r in 0..8 {
+                    let row = (y0 + r) * w + x0;
+                    for c in 0..8 {
+                        acc += mask[row + c];
+                    }
+                }
+                acc / 64.0
+            } else {
+                0.0
+            };
+            ((1.0 - em_mean) * (1.0 - retain_weight * 0.5) * strength.min(1.0)).clamp(0.0, 1.0)
         })
         .collect();
 
@@ -484,9 +791,11 @@ pub fn denoise_and_degrain_frame(
         frame_idx,
         profile,
         denoise_alpha_8x8,
+        banding_risk_8x8,
         retain_weight,
         is_duplicate_frame,
         fade_dc_offset,
+        fade_gain,
     );
 
     if curr.subsampling == ChromaSubsampling::Gray || curr.chroma_width == 0 || curr.chroma_height == 0 {
@@ -562,10 +871,17 @@ pub fn denoise_and_degrain_frame(
         c_out
     };
 
-    let (u_out, v_out) = rayon::join(
+    let (mut u_out, mut v_out) = rayon::join(
         || clean_chroma(&curr.u, |f| &f.u),
         || clean_chroma(&curr.v, |f| &f.v),
     );
+
+    if matches!(source_repair, SourceRepairMode::Deband | SourceRepairMode::Full) && cw >= 8 && ch >= 8 {
+        let cb_cols = cw / 8;
+        let cb_rows = ch / 8;
+        u_out = multi_radius_deband(&u_out, &[], None, cb_cols, cb_rows, cw, ch, frame_idx, transfer, source_repair, max_norm, true);
+        v_out = multi_radius_deband(&v_out, &[], None, cb_cols, cb_rows, cw, ch, frame_idx, transfer, source_repair, max_norm, true);
+    }
 
     let out_frame = YuvFrame {
         width: w,
@@ -592,16 +908,27 @@ fn build_frame_priors(
     frame_idx: u64,
     profile: &GrainProfile,
     denoise_alpha_8x8: Vec<f32>,
+    source_banding_risk_8x8: Vec<f32>,
     retain_weight: f32,
     is_duplicate_frame: bool,
     fade_dc_offset: f32,
+    fade_gain: f32,
 ) -> FramePriors {
     let mut clean_struct_var_8x8 = Vec::with_capacity(num_b8);
-    let mut source_banding_risk_8x8 = Vec::with_capacity(num_b8);
-    let noise_var = profile.avg_sigma * profile.avg_sigma;
+    let mut source_blockiness_8x8 = Vec::with_capacity(num_b8);
 
     for by in 0..b8_rows {
+        let b16y = (by / 2).min(profile.block_rows_16.saturating_sub(1));
         for bx in 0..b8_cols {
+            let b16x = (bx / 2).min(profile.block_cols_16.saturating_sub(1));
+            let blk_idx = b16y * profile.block_cols_16 + b16x;
+            let local_blockiness = profile
+                .blockiness_map_16x16
+                .get(blk_idx)
+                .copied()
+                .unwrap_or(profile.blockiness);
+            source_blockiness_8x8.push(local_blockiness);
+
             let off = (by * 8) * width + (bx * 8);
             let mut sum = 0.0f32;
             let mut sq = 0.0f32;
@@ -615,24 +942,20 @@ fn build_frame_priors(
             }
             let mean = sum / 64.0;
             let var = ((sq / 64.0) - mean * mean).max(0.0);
-            clean_struct_var_8x8.push((var - noise_var * retain_weight).max(0.0));
-            let banding_risk = if var < 4.5 && mean > 16.0 && mean < 140.0 {
-                (1.0 - var / 4.5).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            source_banding_risk_8x8.push(banding_risk);
+            let local_noise_var = interpolate_local_noise_var(&profile.profile_sy, mean);
+            clean_struct_var_8x8.push((var - local_noise_var * retain_weight).max(0.0));
         }
     }
 
     FramePriors {
         frame_idx,
         clean_struct_var_8x8,
-        source_blockiness_8x8: vec![profile.blockiness; num_b8],
+        source_blockiness_8x8,
         source_banding_risk_8x8,
         denoise_alpha_8x8,
         grain_retain_8x8: vec![retain_weight; num_b8],
         is_duplicate_frame,
         fade_dc_offset,
+        fade_gain,
     }
 }
