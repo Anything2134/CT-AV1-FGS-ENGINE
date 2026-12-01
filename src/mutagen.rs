@@ -119,7 +119,7 @@ impl MutagenEngine {
             false
         };
 
-        let row_stats: Vec<(Vec<(usize, BlockSample)>, Vec<(usize, f32, f32, bool)>, f32)> = (0..blocks_y)
+        let row_stats: Vec<(Vec<(usize, BlockSample)>, Vec<(usize, f32, f32, bool, bool)>, f32)> = (0..blocks_y)
             .into_par_iter()
             .map(|by| {
                 let mut row_samples = Vec::new();
@@ -175,8 +175,10 @@ impl MutagenEngine {
                         }
                     }
                     let uniq_cnt: u32 = unique_bits.iter().map(|w| w.count_ones()).sum();
-                    let is_screen_blk = raw_var < 0.01
-                        || (uniq_cnt <= 10 && ortho_jumps >= diag_jumps * 2 + 2);
+                    let is_zero_var_blk = raw_var < 0.01;
+                    let is_ui_edge_blk = uniq_cnt <= 12
+                        && ortho_jumps >= diag_jumps * 2 + 2
+                        && ortho_jumps >= 4;
 
                     // Daala 8-angle CDEF check
                     let mut max_cdef_dir_var = 0.0f32;
@@ -254,7 +256,7 @@ impl MutagenEngine {
                     }
 
                     let avg_scharr = scharr_acc / (14.0 * 14.0);
-                    row_meta.push((bx, blockiness, avg_scharr, is_screen_blk));
+                    row_meta.push((bx, blockiness, avg_scharr, is_zero_var_blk, is_ui_edge_blk));
 
                     if max_cdef_dir_var > cdef_dir_thresh * 4.5
                         || avg_scharr > max_edge
@@ -363,20 +365,24 @@ impl MutagenEngine {
         let mut block_samples = Vec::new();
         let mut blockiness_map_16x16 = vec![1.0f32; blocks_x * blocks_y];
         let mut textures = Vec::new();
-        let mut screen_hits = 0usize;
+        let mut zero_hits = 0usize;
+        let mut ui_hits = 0usize;
         let mut meta_total = 0usize;
         let mut luma_sum = 0.0f32;
 
         for (by, (rs, rm, r_luma)) in row_stats.into_iter().enumerate() {
             luma_sum += r_luma;
-            for (bx, blk_b, scharr, is_scr) in rm {
+            for (bx, blk_b, scharr, is_zero, is_ui) in rm {
                 blockiness_map_16x16[by * blocks_x + bx] = blk_b;
                 if !self.dense_mode && bx + 1 < blocks_x {
                     blockiness_map_16x16[by * blocks_x + bx + 1] = blk_b;
                 }
                 textures.push(scharr);
-                if is_scr {
-                    screen_hits += 1;
+                if is_zero {
+                    zero_hits += 1;
+                }
+                if is_ui {
+                    ui_hits += 1;
                 }
                 meta_total += 1;
             }
@@ -386,7 +392,16 @@ impl MutagenEngine {
         }
 
         let frame_mean_luma = luma_sum / (meta_total.max(1) as f32);
-        let screen_score = (screen_hits as f32) / (meta_total.max(1) as f32);
+        let zero_var_ratio = (zero_hits as f32) / (meta_total.max(1) as f32);
+        let ui_edge_ratio = (ui_hits as f32) / (meta_total.max(1) as f32);
+        // Require real orthogonal UI/text edges so solid black fades score 0.0
+        let screen_score = if ui_edge_ratio >= 0.12
+            || (ui_edge_ratio >= 0.04 && (zero_var_ratio + ui_edge_ratio) > 0.45)
+        {
+            (ui_edge_ratio * 2.5 + zero_var_ratio * 0.5).clamp(0.55, 1.0)
+        } else {
+            0.0
+        };
         let texture_complexity = if !textures.is_empty() {
             textures.iter().sum::<f32>() / (textures.len() as f32)
         } else {
@@ -895,6 +910,23 @@ pub fn fallback_analyze_frame(luma: &[f32], width: usize, height: usize) -> Grai
 
 /// Classifies content into Screen, 2D Anime, 3D CGI, or LiveAction using
 /// unique color counts, exact zero-variance blocks, orthogonal UI edges, and pixel run ratios.
+/// Returns true when >92% of sampled pixels sit at clipped black (<=24) or white (>=232),
+/// preventing pure black fade-in intros on frame 0 from locking content classification.
+pub fn is_blank_frame(luma: &[f32]) -> bool {
+    if luma.is_empty() {
+        return true;
+    }
+    let mut clipped = 0usize;
+    let mut count = 0usize;
+    for &p in luma.iter().step_by(16) {
+        if p <= 24.0 || p >= 232.0 {
+            clipped += 1;
+        }
+        count += 1;
+    }
+    (clipped as f32) / (count.max(1) as f32) > 0.92
+}
+
 pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> ContentType {
     let block_size = 16;
     let blocks_x = width / block_size;
@@ -952,7 +984,7 @@ pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> Content
                 if var < 0.01 {
                     zero_var_blocks += 1;
                 }
-                if uniq_cnt <= 10 && (var < 0.01 || ortho_jumps >= diag_jumps * 2 + 2) {
+                if uniq_cnt <= 12 && ortho_jumps >= diag_jumps * 2 + 2 && ortho_jumps >= 4 {
                     screen_ui_blocks += 1;
                 }
 
@@ -974,10 +1006,10 @@ pub fn classify_frame_auto(luma: &[f32], width: usize, height: usize) -> Content
         .collect();
 
     let total_blocks = (blocks_x * blocks_y).max(1) as f32;
-    let total_zero: usize = stats.iter().map(|s| s.3).sum();
-    let total_ui: usize = stats.iter().map(|s| s.4).sum();
+    let zero_var_ratio = (stats.iter().map(|s| s.3).sum::<usize>() as f32) / total_blocks;
+    let ui_edge_ratio = (stats.iter().map(|s| s.4).sum::<usize>() as f32) / total_blocks;
 
-    if (total_zero as f32) / total_blocks > 0.35 && (total_ui as f32) / total_blocks > 0.50 {
+    if ui_edge_ratio >= 0.12 || (ui_edge_ratio >= 0.04 && (zero_var_ratio + ui_edge_ratio) > 0.45) {
         return ContentType::Screen;
     }
 

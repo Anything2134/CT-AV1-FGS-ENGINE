@@ -17,7 +17,8 @@ pub use fgs_out::{
 pub use motion::{estimate_motion_field, estimate_motion_field_yuv};
 pub use mutagen::{
     classify_frame_auto, default_70mm_ar_coeffs, fallback_analyze_frame,
-    generate_iso_photon_profile, get_subtle_70mm_profile, solve_ar_yule_walker, MutagenEngine,
+    generate_iso_photon_profile, get_subtle_70mm_profile, is_blank_frame, solve_ar_yule_walker,
+    MutagenEngine,
 };
 pub use scene::{parse_av1an_scenes, FrameTransitionInfo, SceneDetector};
 pub use types::*;

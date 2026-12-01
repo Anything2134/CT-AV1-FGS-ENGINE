@@ -11,7 +11,7 @@ use ct_fgs_engine::fgs_out::{
 use ct_fgs_engine::motion::estimate_motion_field;
 use ct_fgs_engine::mutagen::{
     classify_frame_auto, fallback_analyze_frame, generate_iso_photon_profile,
-    get_subtle_70mm_profile, MutagenEngine,
+    get_subtle_70mm_profile, is_blank_frame, MutagenEngine,
 };
 use ct_fgs_engine::scene::{parse_av1an_scenes, SceneDetector};
 use ct_fgs_engine::types::{
@@ -23,7 +23,7 @@ use ct_fgs_engine::y4m::{Y4mStream, Y4mWriter};
 
 #[derive(Parser, Debug)]
 #[command(name = "CT-AV1-FGS-ENGINE")]
-#[command(version = "3.1.0")]
+#[command(version = "3.1.1")]
 #[command(about = "Psychovisual AV1 Film Grain Synthesis, Daala-Guided MCTF Denoiser, and SVT-AV1 Event Engine")]
 struct Args {
     #[arg(short, long, required_unless_present = "emit_vs_plugin", help = "Path to .vpy script or video container (.mkv, .mp4, .y4m)")]
@@ -174,12 +174,14 @@ fn build_entry_for_profile(
     let seed = deterministic_grain_seed(args.grain_seed, scene_id, start_f);
     let restricted_range = effective_range != ColorRange::Full;
 
-    let auto_screen_scene = prof.screen_score > 0.60
+    let explicit_screen = args.tune == TuneProfile::Screen || args.force_type == Some(ContentType::Screen);
+    let auto_screen_scene = prof.screen_score > 0.50
         && args.tune == TuneProfile::Auto
         && args.force_type.is_none()
         && args.grain == GrainPolicy::Auto
         && !eff_tune_grain;
-    if grain_off || content_type == ContentType::Screen || auto_screen_scene {
+
+    if grain_off || explicit_screen || auto_screen_scene {
         return FgsTableEntry {
             start_frame: start_f,
             end_frame: end_f,
@@ -357,7 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input_path = args.input.as_ref().ok_or("Input path (-i / --input) is required")?;
 
-    let (eff_tune_grain, eff_fg_full, eff_forced_full, default_retain, mut grain_off) = match args.grain {
+    let (eff_tune_grain, eff_fg_full, eff_forced_full, default_retain, grain_off) = match args.grain {
         GrainPolicy::Hybrid => (true, true, args.forced_fg_search_full, 50.0, false),
         GrainPolicy::Preserve => (false, false, false, 100.0, true),
         GrainPolicy::Synthesize => (true, true, false, 0.0, false),
@@ -404,6 +406,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    let eff_denoise_strength = if args.tune == TuneProfile::Screen
+        || args.force_type == Some(ContentType::Screen)
+        || args.grain == GrainPolicy::Preserve
+    {
+        0.0
+    } else {
+        args.denoise_strength
+    };
+
     let eff_protect_lines = match args.tune {
         TuneProfile::Anime => true,
         _ => args.protect_lines,
@@ -411,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let target_iso: Option<u32> = args.iso.or_else(|| args.photon_noise.map(|n| (n as u32) * 100));
 
-    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.1.0 (Prometheus-Ready | Apache-2.0)...");
+    eprintln!("[*] Initializing CT-AV1-FGS-ENGINE v3.1.1 (Prometheus-Ready | Apache-2.0)...");
     let mut stream = Y4mStream::from_input(input_path)?;
     let is_monochrome = stream.subsampling == ChromaSubsampling::Gray;
 
@@ -478,12 +489,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut lookahead_queue: VecDeque<GrainProfile> = VecDeque::new();
 
     if let Some(ref y4m_out_path) = args.output_y4m {
-        let mut eff_denoise_strength = if args.tune == TuneProfile::Screen || args.grain == GrainPolicy::Preserve {
-            0.0
-        } else {
-            args.denoise_strength
-        };
-
         let provided_scenes = if let Some(ref sc_path) = args.scenes {
             Some(parse_av1an_scenes(sc_path)?)
         } else {
@@ -500,18 +505,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         while ring.len() < 3 && !eof_reached {
             if let Some(frame) = stream.read_next_yuv_frame() {
-                let ctype = *content_type_opt.get_or_insert_with(|| {
+                let ctype = if let Some(ct) = content_type_opt {
+                    ct
+                } else if !is_blank_frame(&frame.y) {
                     let auto = classify_frame_auto(&frame.y, stream.width, stream.height);
                     eprintln!("[*] Content type auto-detected: {:?}", auto);
+                    content_type_opt = Some(auto);
                     auto
-                });
-
-                if ctype == ContentType::Screen && args.tune == TuneProfile::Auto {
-                    eff_denoise_strength = 0.0;
-                    if args.grain == GrainPolicy::Auto && !args.tune_grain {
-                        grain_off = true;
-                    }
-                }
+                } else {
+                    ContentType::LiveAction
+                };
 
                 let trans = scene_detector.evaluate_frame(&frame.y, stream.width, stream.height, next_frame_idx);
                 let is_cut = if let Some(ref scenes) = provided_scenes {
@@ -571,7 +574,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let mut y4m_writer = Y4mWriter::create(y4m_out_path, &stream.raw_header_line, stream.bit_depth, args.dither)?;
 
-        let content_type = content_type_opt.unwrap_or(ContentType::LiveAction);
+        let mut content_type = content_type_opt.unwrap_or(ContentType::LiveAction);
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
             let eff_int = if args.force_bypass == 1 { 1.0 } else { args.intensity };
             (ContentType::LiveAction, eff_int)
@@ -585,6 +588,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while center_pos < ring.len() {
             while ring.len() - center_pos <= 2 && !eof_reached {
                 if let Some(frame) = stream.read_next_yuv_frame() {
+                    if content_type_opt.is_none() && !is_blank_frame(&frame.y) {
+                        let auto = classify_frame_auto(&frame.y, stream.width, stream.height);
+                        eprintln!("[*] Content type auto-detected on first active frame: {:?}", auto);
+                        content_type_opt = Some(auto);
+                        content_type = auto;
+                    }
+
                     let trans = scene_detector.evaluate_frame(&frame.y, stream.width, stream.height, next_frame_idx);
                     let is_cut = if let Some(ref scenes) = provided_scenes {
                         scenes.iter().any(|s| s.start_frame == next_frame_idx && next_frame_idx > 0)
@@ -633,8 +643,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let (c_idx, ref c_frame, c_sid, is_dup, fade_dc, fade_g) = ring[center_pos];
+            let prof_ref = &scene_profiles[&c_sid];
+            let scene_denoise_strength = if prof_ref.screen_score > 0.50
+                && args.tune == TuneProfile::Auto
+                && args.force_type.is_none()
+            {
+                0.0
+            } else {
+                eff_denoise_strength
+            };
 
-            // Fix duplicate-frame flicker: directly emit bit-identical t-1 cleaned frame when is_dup == true
             let (cleaned_frame, priors) = if is_dup {
                 if let Some((ref prev_f, ref prev_p)) = prev_cleaned {
                     let mut p_dup = prev_p.clone();
@@ -645,14 +663,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (prev_f.clone(), p_dup)
                 } else {
                     let neighbors: [Option<&YuvFrame>; 5] = [None, None, Some(c_frame), None, None];
-                    let prof_ref = &scene_profiles[&c_sid];
                     denoise_and_degrain_frame(
                         &neighbors,
                         prof_ref,
                         c_idx as u64,
                         eff_grain_retain,
                         eff_protect_lines,
-                        eff_denoise_strength,
+                        scene_denoise_strength,
                         args.denoise_detail_protect,
                         !args.no_spatial_clamp,
                         effective_transfer,
@@ -681,15 +698,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     get_same_scene(2),
                 ];
 
-                let prof_ref = &scene_profiles[&c_sid];
-                let scene_denoise_strength = if prof_ref.screen_score > 0.60
-                    && args.tune == TuneProfile::Auto
-                    && args.force_type.is_none()
-                {
-                    0.0
-                } else {
-                    eff_denoise_strength
-                };
                 denoise_and_degrain_frame(
                     &neighbors,
                     prof_ref,
@@ -759,18 +767,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         y4m_writer.flush()?;
     } else if eff_fg_full || eff_forced_full {
         let first_frame = stream.read_next_yuv_frame().ok_or("Failed to read initial frame")?;
-        let content_type = if let Some(ct) = content_type_opt {
+        let mut content_type = if let Some(ct) = content_type_opt {
             eprintln!("[*] Content type forced/tuned: {:?}", ct);
             ct
-        } else {
+        } else if !is_blank_frame(&first_frame.y) {
             let auto = classify_frame_auto(&first_frame.y, stream.width, stream.height);
             eprintln!("[*] Content type auto-detected: {:?}", auto);
+            content_type_opt = Some(auto);
             auto
+        } else {
+            ContentType::LiveAction
         };
-
-        if content_type == ContentType::Screen && args.tune == TuneProfile::Auto && args.grain == GrainPolicy::Auto && !args.tune_grain {
-            grain_off = true;
-        }
 
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
             let eff_int = if args.force_bypass == 1 {
@@ -817,6 +824,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 };
 
+                if content_type_opt.is_none() && !is_blank_frame(&curr_frame.y) {
+                    let auto = classify_frame_auto(&curr_frame.y, stream.width, stream.height);
+                    eprintln!("[*] Content type auto-detected on first active frame: {:?}", auto);
+                    content_type_opt = Some(auto);
+                    content_type = auto;
+                }
+
                 let mf = prev_opt.as_ref().map(|p| estimate_motion_field(&curr_frame.y, p, stream.width, stream.height, 16));
                 let raw_prof = if args.mutagen == MutagenState::On {
                     mutagen_engine.analyze_frame(&curr_frame.y, Some(&curr_frame), prev_opt.as_deref(), mf.as_ref(), stream.width, stream.height, analysis_ctype)
@@ -845,7 +859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, args.denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(seg.start_frame, seg.end_frame, &prof, eff_denoise_strength));
 
                 if idx % 10 == 0 || idx == segments.len() - 1 {
                     eprintln!(
@@ -872,6 +886,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut frame_idx = 1usize;
 
             while let Some(curr_yuv) = stream.read_next_yuv_frame() {
+                if content_type_opt.is_none() && !is_blank_frame(&curr_yuv.y) {
+                    let auto = classify_frame_auto(&curr_yuv.y, stream.width, stream.height);
+                    eprintln!("[*] Content type auto-detected on first active frame: {:?}", auto);
+                    content_type_opt = Some(auto);
+                    content_type = auto;
+                }
+
                 let trans = scene_detector.evaluate_frame(&curr_yuv.y, stream.width, stream.height, frame_idx);
 
                 if frame_idx.saturating_sub(scene_start) == 24 || scene_mid_pair.is_none() {
@@ -909,7 +930,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stream.width,
                         stream.height,
                     ));
-                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
+                    vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
 
                     eprintln!(
                         "    - Native Scene {} [{}..{}]: Luma={:.1} | Grain={:.2} | Lag={}",
@@ -972,7 +993,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.width,
                     stream.height,
                 ));
-                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, args.denoise_strength));
+                vs_telemetry.push(make_vs_telemetry(scene_start, frame_idx, &prof, eff_denoise_strength));
             }
         }
     } else {
@@ -988,10 +1009,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[*] Content type auto-detected: {:?}", auto);
             auto
         };
-
-        if content_type == ContentType::Screen && args.tune == TuneProfile::Auto && args.grain == GrainPolicy::Auto && !args.tune_grain {
-            grain_off = true;
-        }
 
         let (analysis_ctype, effective_tune_intensity) = if is_tuning_active && args.force_bypass >= 1 {
             let eff_int = if args.force_bypass == 1 { 1.0 } else { args.intensity };
@@ -1031,7 +1048,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stream.width,
             stream.height,
         );
-        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, args.denoise_strength));
+        vs_telemetry.push(make_vs_telemetry(0, 999999999, &prof, eff_denoise_strength));
         entries.push(entry);
     }
 
